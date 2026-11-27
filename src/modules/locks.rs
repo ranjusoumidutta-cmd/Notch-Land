@@ -67,7 +67,7 @@ impl Module for Locks {
             if new[i] != self.state[i] && enabled[i] {
                 let (label, color) = if new[i] { ("On", palette::GREEN) } else { ("Off", palette::TEXT_DIM) };
                 cx.fx.peek(
-                    Peek::new(Icon::Keyboard, color, "", "")
+                    Peek::new(if i == 0 { Icon::CapsLock } else { Icon::Keyboard }, color, "", "")
                         .trailing(Trailing::Level {
                             frac: if new[i] { 1.0 } else { 0.0 },
                             color,
@@ -85,7 +85,7 @@ impl Module for Locks {
         if self.state[0] {
             out.push(Indicator {
                 color: palette::TEXT_DIM,
-                icon: Some(Icon::Keyboard),
+                icon: Some(Icon::CapsLock),
                 label: Some("Caps Lock".into()),
                 battery: None,
                 dot: false,

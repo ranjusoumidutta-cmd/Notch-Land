@@ -248,6 +248,10 @@ impl Module for Clipboard {
         true
     }
 
+    fn page_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     fn page_height(&self, _w: f32) -> f32 {
         if crate::ui::look_alcove() {
             return if self.items.is_empty() { 120.0 } else { 178.0 };

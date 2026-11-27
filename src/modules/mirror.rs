@@ -42,7 +42,8 @@ const FRAME_GAP: Duration = Duration::from_millis(45);
 static SHOWING: AtomicBool = AtomicBool::new(false);
 
 pub fn showing() -> bool {
-    SHOWING.load(Ordering::Relaxed)
+    // the camera lives on the Wi-Fi & Bluetooth page now, so the home page never grows for it
+    false
 }
 
 #[derive(Clone, PartialEq)]
@@ -66,6 +67,8 @@ struct Msg {
 }
 
 pub struct Mirror {
+    /// The module that gets the camera's messages: Mirror itself, or the Wi-Fi & Bluetooth page that holds it.
+    owner: ModuleId,
     state: State,
     frame: Option<ImageData>,
     /// Set to stop the running worker.
@@ -82,7 +85,29 @@ pub struct Mirror {
 
 impl Mirror {
     pub fn new() -> Self {
-        Self { state: State::Idle, frame: None, stop: None, gen: 0, page_seen: Instant::now(), drawn_id: None, p: 0.0, p_at: Instant::now() }
+        Self {
+            owner: ID,
+            state: State::Idle,
+            frame: None,
+            stop: None,
+            gen: 0,
+            page_seen: Instant::now(),
+            drawn_id: None,
+            p: 0.0,
+            p_at: Instant::now(),
+        }
+    }
+
+    /// The Mirror that lives on the Wi-Fi & Bluetooth page: the camera's messages come to that page.
+    pub fn in_control() -> Self {
+        let mut m = Self::new();
+        m.owner = "control";
+        m
+    }
+
+    /// Is this message one of the camera's? (The Wi-Fi & Bluetooth page routes by type.)
+    pub(super) fn accepts(msg: &Box<dyn Any + Send>) -> bool {
+        msg.is::<Msg>()
     }
 
     fn begin(&mut self, bus: &Bus) {
@@ -97,8 +122,9 @@ impl Mirror {
         self.frame = None;
         self.page_seen = Instant::now();
         SHOWING.store(true, Ordering::Relaxed);
+        let owner = self.owner;
         let bus = bus.clone();
-        if std::thread::Builder::new().name("mirror".into()).spawn(move || worker(gen, stop, bus)).is_err() {
+        if std::thread::Builder::new().name("mirror".into()).spawn(move || worker(owner, gen, stop, bus)).is_err() {
             self.stop = None;
             self.state = State::Failed("Couldn't start the camera".into());
         }
@@ -233,7 +259,7 @@ impl Module for Mirror {
         SHOWING.store(open || p > 0.01, Ordering::Relaxed);
 
         // the camera icon, in the gear's style
-        let btn = Rect::new(r.x + 24.0, r.y - 8.0, 22.0, 22.0);
+        let btn = Rect::new(r.x - 4.0, r.y - 8.0, 22.0, 22.0);
         if p < 0.995 {
             let hover = p < 0.02 && ui.hovered(btn.expand(4.0));
             if hover {
@@ -346,7 +372,7 @@ impl Module for Mirror {
             ui.p.alpha = outer;
             if p < 0.02 {
                 let style = if al {
-                    ButtonStyle::filled(Color::white(0.94)).fg(Color::hex(0x0E0E10)).scale(0.5)
+                    ButtonStyle::default().fg(Color::white(0.92)).scale(0.62)
                 } else {
                     ButtonStyle::filled(Color::white(0.09)).scale(0.52)
                 };
@@ -422,14 +448,14 @@ impl Module for Mirror {
 // Worker
 // ---------------------------------------------------------------------------
 
-fn worker(gen: u32, stop: Arc<AtomicBool>, bus: Bus) {
+fn worker(owner: ModuleId, gen: u32, stop: Arc<AtomicBool>, bus: Bus) {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
-    if let Err(why) = run(gen, &stop, &bus) {
-        bus.to_module(ID, Msg { gen, kind: Kind::Failed(why) });
+    if let Err(why) = run(owner, gen, &stop, &bus) {
+        bus.to_module(owner, Msg { gen, kind: Kind::Failed(why) });
     } else {
-        bus.to_module(ID, Msg { gen, kind: Kind::Ended });
+        bus.to_module(owner, Msg { gen, kind: Kind::Ended });
     }
 }
 
@@ -437,7 +463,7 @@ fn step<T>(what: &str, r: windows::core::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e}"))
 }
 
-fn run(gen: u32, stop: &AtomicBool, bus: &Bus) -> Result<(), String> {
+fn run(owner: ModuleId, gen: u32, stop: &AtomicBool, bus: &Bus) -> Result<(), String> {
     // the first camera that offers a colour stream
     let groups = step("camera list", MediaFrameSourceGroup::FindAllAsync().and_then(|o| o.join()))?;
     let mut chosen = None;
@@ -483,7 +509,7 @@ fn run(gen: u32, stop: &AtomicBool, bus: &Bus) -> Result<(), String> {
     while !stop.load(Ordering::Acquire) {
         if let Ok(frame) = reader.TryAcquireLatestFrame() {
             if let Some(img) = to_image(&frame) {
-                bus.to_module(ID, Msg { gen, kind: Kind::Frame(img) });
+                bus.to_module(owner, Msg { gen, kind: Kind::Frame(img) });
             }
         }
         std::thread::sleep(FRAME_GAP);

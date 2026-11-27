@@ -44,8 +44,8 @@ use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, VIRTUAL_KEY, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 use super::{Cx, Module, ModuleId, Peek, SystemEvent, Trailing};
@@ -62,6 +62,8 @@ const PKEY_FRIENDLY_NAME: PROPERTYKEY =
 const OWN_CHANGE: windows::core::GUID = windows::core::GUID::from_u128(0x6d1c2a4e_93b7_4f0a_b5e1_0d4e7a9c3f21);
 /// Hotkey ids for the volume keys (the shell's own hotkeys start at 0x4E00).
 const KEYS: [(i32, VIRTUAL_KEY); 3] = [(0x4F00, VK_VOLUME_UP), (0x4F01, VK_VOLUME_DOWN), (0x4F02, VK_VOLUME_MUTE)];
+/// The volume keys with Ctrl held: the small 2 % steps (a plain press moves 10 %).
+const FINE_KEYS: [(i32, VIRTUAL_KEY); 2] = [(0x4F03, VK_VOLUME_UP), (0x4F04, VK_VOLUME_DOWN)];
 
 /// Last known output volume (an `f32` as bits; negative = not known yet) and panel brightness
 /// (percent, -1 = none), for the control center sliders.
@@ -199,6 +201,9 @@ impl Osd {
                         crate::log!("osd: volume key {:#x} unavailable: {e}", vk.0);
                     }
                 }
+                for (id, vk) in FINE_KEYS {
+                    let _ = unsafe { RegisterHotKey(Some(hwnd.hwnd()), id, MOD_CONTROL, vk.0 as u32) };
+                }
                 self.keys = Some(hwnd);
             }
             (false, Some(hwnd)) => {
@@ -210,6 +215,9 @@ impl Osd {
 
     fn release_keys(&mut self, hwnd: SendHwnd) {
         for (id, _) in KEYS {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd.hwnd()), id) };
+        }
+        for (id, _) in FINE_KEYS {
             let _ = unsafe { UnregisterHotKey(Some(hwnd.hwnd()), id) };
         }
         self.keys = None;
@@ -267,6 +275,13 @@ impl Module for Osd {
             SystemEvent::ConfigReloaded => self.sync_keys(cx, crate::app::peeks_shown()),
             SystemEvent::PeeksShown(shown) => self.sync_keys(cx, *shown),
             SystemEvent::Hotkey(id) if self.keys.is_some() => {
+                if let Some(&(_, vk)) = FINE_KEYS.iter().find(|k| k.0 == *id) {
+                    let dir = if vk == VK_VOLUME_UP { 2 } else { -2 };
+                    if let Some(tx) = &self.tx {
+                        let _ = tx.send(Cmd::Step(dir));
+                    }
+                    return;
+                }
                 let cmd = match KEYS.iter().find(|k| k.0 == *id).map(|k| k.1) {
                     Some(VK_VOLUME_UP) => Cmd::Step(1),
                     Some(VK_VOLUME_DOWN) => Cmd::Step(-1),
@@ -487,8 +502,10 @@ fn volume_worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                         let level = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                         // either volume key unmutes, as in Windows
                         let _ = v.SetMute(false, &OWN_CHANGE);
-                        let _ = v
-                            .SetMasterVolumeLevelScalar(stepped(level, dir, STEP.load(Ordering::Relaxed)), &OWN_CHANGE);
+                        let _ = v.SetMasterVolumeLevelScalar(
+                            stepped(level, dir.signum(), if dir.abs() >= 2 { 2 } else { 10 }),
+                            &OWN_CHANGE,
+                        );
                         report(v, &bus);
                     }
                 }
@@ -792,11 +809,12 @@ mod flyout {
     use windows::core::{BOOL, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
     use windows::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
-        ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_TOPMOST,
+        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_TOPMOST,
     };
 
     static ON: AtomicBool = AtomicBool::new(false);
@@ -858,14 +876,19 @@ mod flyout {
         let class = String::from_utf16_lossy(&cb[..n]);
         let exe = exe_name(pid);
         if ctx.diag {
-            crate::log!("osd: small topmost window: class={class} exe={exe} {w}x{ht} at {},{} ex={ex:#x}", r.left, r.top);
+            crate::log!(
+                "osd: small topmost window: class={class} exe={exe} {w}x{ht} at {},{} ex={ex:#x}",
+                r.left,
+                r.top
+            );
             return true.into();
         }
         let shell = matches!(
             exe.as_str(),
             "explorer.exe" | "shellexperiencehost.exe" | "shellhost.exe" | "systemsettings.exe" | "textinputhost.exe"
         );
-        let keep = class.starts_with("Shell_") || matches!(class.as_str(), "Progman" | "WorkerW" | "NotifyIconOverflowWindow");
+        let keep =
+            class.starts_with("Shell_") || matches!(class.as_str(), "Progman" | "WorkerW" | "NotifyIconOverflowWindow");
         if !shell || keep {
             return true.into();
         }

@@ -4,6 +4,8 @@
 //! resources (brushes, text formats, bitmaps) across frames and `Painter`
 //! is the immediate drawing API handed to the UI each frame.
 
+pub mod folder_icon;
+pub mod glass_sky;
 pub mod icons;
 pub mod image;
 mod pack;
@@ -303,6 +305,9 @@ pub struct Res {
     /// Text whose middle lies below this height (logical units) is over the see-through glass at the
     /// bottom of the notch, and gets a thin dark outline so it stays readable (None = no outline).
     halo_y: Option<f32>,
+    /// Real Gaussian blurs (see `gauss_pass`), and the two spare pictures text is blurred in.
+    true_blur: bool,
+    tb: Option<(u32, u32, ID2D1Bitmap1, ID2D1Bitmap1)>,
 }
 
 /// Spare glass pictures: (width, height of the picture, the picture).
@@ -394,6 +399,8 @@ impl Res {
                 band_geo: None,
                 rim_pool: RimPool::default(),
                 halo_y: None,
+                true_blur: true,
+                tb: None,
             })
         }
     }
@@ -569,6 +576,9 @@ pub struct Painter<'a> {
     base: Matrix3x2,
     local: Matrix3x2,
     dc1: Option<ID2D1DeviceContext1>,
+    /// Rounded shapes get smooth corners (Apple's continuous corners: the curve starts earlier along the edge and
+    /// eases into the corner, instead of a round arc that starts all at once). Off unless a window turns it on.
+    pub smooth: bool,
 }
 
 impl<'a> Painter<'a> {
@@ -580,7 +590,7 @@ impl<'a> Painter<'a> {
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         let dc1 = dc.cast::<ID2D1DeviceContext1>().ok();
-        Self { dc, gfx, res, alpha: 1.0, scale, base, local: Matrix3x2::identity(), dc1 }
+        Self { dc, gfx, res, alpha: 1.0, scale, base, local: Matrix3x2::identity(), dc1, smooth: false }
     }
 
     #[allow(dead_code)]
@@ -597,6 +607,18 @@ impl<'a> Painter<'a> {
         self.local = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx + dx, M32: cy - s * cy + dy };
         let m = self.local * self.base;
         unsafe { self.dc.SetTransform(&m) }
+    }
+
+    /// Scale everything drawn next by `s` about (`cx`, `cy`). Returns the previous transform for
+    /// `pop_local`; it stacks on top of any transform set with `set_local`.
+    pub fn push_scale(&mut self, s: f32, cx: f32, cy: f32) -> Matrix3x2 {
+        let prev = self.local;
+        let s = s.max(0.001);
+        let m = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx - s * cx, M32: cy - s * cy };
+        self.local = m * prev;
+        let t = self.local * self.base;
+        unsafe { self.dc.SetTransform(&t) }
+        prev
     }
 
     /// Squash everything drawn next vertically around the line `py` (a flap
@@ -758,9 +780,15 @@ impl<'a> Painter<'a> {
             self.fill_rect(r, c);
             return;
         }
-        let key = (1, q(r.w), q(r.h), q(rad), 0);
+        let key = (if self.smooth { 11 } else { 1 }, q(r.w), q(r.h), q(rad), 0);
+        let smooth = self.smooth;
         self.fill_cached(key, r.x, r.y, c, |b| {
-            b.rounded_rect(Rect::new(0.0, 0.0, uq(key.1), uq(key.2)), uq(key.3), true)
+            let local = Rect::new(0.0, 0.0, uq(key.1), uq(key.2));
+            if smooth {
+                b.smooth_rounded_rect(local, uq(key.3));
+            } else {
+                b.rounded_rect(local, uq(key.3), true)
+            }
         });
     }
 
@@ -814,14 +842,23 @@ impl<'a> Painter<'a> {
             return;
         }
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
-        let key = (2, q(r.w), q(r.h), q(rad), q(width));
+        let key = (if self.smooth { 12 } else { 2 }, q(r.w), q(r.h), q(rad), q(width));
+        let smooth = self.smooth;
         self.fill_cached(key, r.x, r.y, c, |b| {
             let (w, ht, rad, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
             let local = Rect::new(0.0, 0.0, w, ht);
-            b.rounded_rect(local.expand(h), rad + h, true);
             let inner = local.inset(h);
-            if inner.w > 0.0 && inner.h > 0.0 {
-                b.rounded_rect(inner, (rad - h).max(0.0), false);
+            if smooth {
+                // the ring between two smooth outlines (filled with the alternate rule, so the inside stays clear)
+                b.smooth_rounded_rect(local.expand(h), rad + h);
+                if inner.w > 0.0 && inner.h > 0.0 {
+                    b.smooth_rounded_rect_ccw(inner, (rad - h).max(0.0));
+                }
+            } else {
+                b.rounded_rect(local.expand(h), rad + h, true);
+                if inner.w > 0.0 && inner.h > 0.0 {
+                    b.rounded_rect(inner, (rad - h).max(0.0), false);
+                }
             }
         });
     }
@@ -1127,6 +1164,9 @@ impl<'a> Painter<'a> {
     /// there is no gap). The rings' opacities add up to a smooth Gaussian-like falloff, and the whole
     /// shadow fades to nothing toward the top edge so it has no hard corners there.
     pub fn notch_shadow(&self, body: Rect, radius: f32, ear: f32, opacity: f32) {
+        if crate::ui::island() {
+            return;
+        }
         if opacity <= 0.004 || body.w <= 4.0 || body.h <= 4.0 {
             return;
         }
@@ -1135,9 +1175,13 @@ impl<'a> Painter<'a> {
         let r0 = radius.min(body.w * 0.5).min(h - ear.min(h * 0.5)).max(0.0);
         let e = ear.min(h * 0.5).max(0.0);
         let alcove = crate::ui::look_alcove() && r0 * 2.0 < body.w - 0.5;
-        let (ex, ey, tp, cn, en) =
-            if alcove { (e, (e * ear_tall(h)).min(h * 0.5), wall_taper(h), CORNER_N, EAR_N) } else { (e, e, 0.0, 2.0, 2.0) };
+        let (ex, ey, tp, cn, en) = if alcove {
+            (e, (e * ear_tall(h)).min(h * 0.5), wall_taper(h), CORNER_N, EAR_N)
+        } else {
+            (e, e, 0.0, 2.0, 2.0)
+        };
         let r = if alcove { r0.min(h - ey).max(0.0) } else { r0 };
+        let cn = if alcove { corner_n(r) } else { cn };
         // the notch itself (the same 20 steps as `notch_path`), walked backwards so it cuts a hole out of each ring
         let hole: Vec<(f32, f32)> = notch_outline(x0, x1, h, r, ex, ey, tp, cn, en, 20).into_iter().rev().collect();
         const LAYERS: usize = 24;
@@ -1492,10 +1536,43 @@ impl<'a> Painter<'a> {
         }
         let Ok(b) = r.bmp.cast::<ID2D1Bitmap>() else { return };
         unsafe {
-            let mode = if r.step > 1 { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+            let mode =
+                if r.step > 1 { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
             // only the part that holds the rim (the picture may be a little bigger)
             let src = D2D_RECT_F { left: 0.0, top: 0.0, right: r.used.0 as f32, bottom: r.used.1 as f32 };
             self.dc.DrawBitmap(&b, Some(&rf(dst)), a, mode, Some(&src), None);
+        }
+    }
+
+    /// Draws premultiplied BGRA pixels (`w` x `h`) over `dst` (logical units) at `opacity`, smoothly. For small
+    /// pictures worked out on the processor each frame: the bitmap comes from a pool and is only refilled.
+    pub fn draw_pixels(&self, dst: Rect, w: usize, h: usize, px: &[u32], opacity: f32) {
+        if let Some(pic) = self.res.rim_pic(0, 0, w, h, 2, px, 1.0) {
+            self.draw_rim_to(&pic, dst, opacity);
+        }
+    }
+
+    /// Fill a rounded card with a part of a small picture, stretched smoothly by the graphics card. The picture
+    /// sits where its own `rect` says (in the same units as `card`).
+    pub fn fill_rim_rounded(&self, r: &RimPic, card: Rect, radius: f32, opacity: f32) {
+        let a = opacity * self.alpha;
+        if a <= 0.002 || card.w <= 0.5 || card.h <= 0.5 || r.used.0 == 0 {
+            return;
+        }
+        unsafe {
+            let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let Ok(brush) = self.dc.CreateBitmapBrush(&r.bmp, Some(&bprops), None) else { return };
+            let k = r.rect.w / r.used.0 as f32;
+            let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: r.rect.x, M32: r.rect.y };
+            brush.SetTransform(&m);
+            brush.SetOpacity(a);
+            let rad = radius.min(card.w * 0.5).min(card.h * 0.5);
+            let rr = D2D1_ROUNDED_RECT { rect: rf(card), radiusX: rad, radiusY: rad };
+            self.dc.FillRoundedRectangle(&rr, &brush);
         }
     }
 }
@@ -1557,7 +1634,8 @@ impl Res {
                         D2D1_EXTEND_MODE_CLAMP,
                     )
                     .ok()?;
-                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, 0.0), endPoint: v2(0.0, h as f32) };
+                    let props =
+                        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, 0.0), endPoint: v2(0.0, h as f32) };
                     masks.push(dc.CreateLinearGradientBrush(&props, None, &coll).ok()?);
                 }
                 self.band_mask = Some((h, masks));
@@ -1825,8 +1903,10 @@ impl Res {
             return false;
         }
         let (w, h) = s.px;
-        let f = (sigma / 0.43).clamp(2.0, 64.0);
-        let k = (f.log2().floor().max(1.0) as usize).min(6);
+        let tb = self.true_blur;
+        // a real blur: shrink until it is only a few pixels wide, blur there, stretch back
+        let f = if tb { (sigma / 2.5).max(2.0) } else { (sigma / 0.43).clamp(2.0, 64.0) };
+        let k = (f.log2().floor().max(1.0) as usize).min(if tb { 5 } else { 6 });
         let dc = self.dc.clone();
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -1851,7 +1931,9 @@ impl Res {
                 dc.Clear(Some(&clear));
                 let d = D2D_RECT_F { left: 0.0, top: 0.0, right: nw as f32, bottom: nh as f32 };
                 match &part {
-                    Some(r) => dc.DrawBitmap(&src, Some(&d), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(r), None),
+                    Some(r) => {
+                        dc.DrawBitmap(&src, Some(&d), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(r), None)
+                    }
                     None => dc.DrawBitmap(&src, Some(&d), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None),
                 }
                 let ok = dc.EndDraw(None, None).is_ok();
@@ -1884,13 +1966,25 @@ impl Res {
                 return false;
             }
         }
-        if !draw(&s.mips[k - 1], blur, sw, sh, None) {
-            return false;
-        }
-        // stretch back up, never more than 2x at a time
         let (nw, nh) = dims(k);
-        if !draw(blur, &s.mips[k - 1], nw, nh, Some((sw, sh))) {
-            return false;
+        if tb {
+            let taps = gauss_taps(sigma / (1u32 << k) as f32);
+            let (Ok(m), Ok(bl)) = (s.mips[k - 1].cast::<ID2D1Bitmap>(), blur.cast::<ID2D1Bitmap>()) else {
+                return false;
+            };
+            if !gauss_pass(&dc, &m, blur, nw, nh, &taps, true)
+                || !gauss_pass(&dc, &bl, &s.mips[k - 1], nw, nh, &taps, false)
+            {
+                return false;
+            }
+        } else {
+            if !draw(&s.mips[k - 1], blur, sw, sh, None) {
+                return false;
+            }
+            // stretch back up, never more than 2x at a time
+            if !draw(blur, &s.mips[k - 1], nw, nh, Some((sw, sh))) {
+                return false;
+            }
         }
         for lvl in (1..k).rev() {
             let (nw, nh) = dims(lvl);
@@ -1919,6 +2013,156 @@ impl<'a> Painter<'a> {
         unsafe {
             self.dc.DrawBitmap(&bm, Some(&dest), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         }
+    }
+
+    /// `snapshot_blurred`, drawn `sc` times its size around its middle and moved by (dx, dy).
+    pub fn snapshot_blurred_scaled(&self, s: &Snapshot, sc: f32, dx: f32, dy: f32, opacity: f32) {
+        let a = opacity * self.alpha;
+        if a <= 0.002 || sc <= 0.01 {
+            return;
+        }
+        let Some(bm) = s.blur_used.and(s.mips.first()).and_then(|m| m.cast::<ID2D1Bitmap>().ok()) else {
+            self.snapshot_scaled(s, sc, dx, dy, opacity, false);
+            return;
+        };
+        let (w, h) = (s.rect.w * sc, s.rect.h * sc);
+        let x = s.rect.x + (s.rect.w - w) * 0.5 + dx;
+        let y = s.rect.y + (s.rect.h - h) * 0.5 + dy;
+        let dest = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        unsafe {
+            self.dc.DrawBitmap(&bm, Some(&dest), a, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        }
+    }
+}
+
+/// Normalised Gaussian weights for a blur `sigma` pixels wide.
+fn gauss_taps(sigma: f32) -> Vec<f32> {
+    let sigma = sigma.max(0.3);
+    let r = (sigma * 2.6).ceil().clamp(1.0, 14.0) as i32;
+    let mut t: Vec<f32> = (-r..=r).map(|i| (-((i * i) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = t.iter().sum();
+    t.iter_mut().for_each(|x| *x /= sum);
+    t
+}
+
+/// One direction of a Gaussian blur: the top-left `w` x `h` pixels of `from` are added up into `to`
+/// (cleared first) shifted by each tap's distance and scaled by its weight.
+fn gauss_pass(
+    dc: &ID2D1DeviceContext,
+    from: &ID2D1Bitmap,
+    to: &ID2D1Bitmap1,
+    w: u32,
+    h: u32,
+    taps: &[f32],
+    horiz: bool,
+) -> bool {
+    let r = (taps.len() / 2) as i32;
+    let src = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+    let ident = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
+    unsafe {
+        dc.SetTarget(to);
+        dc.SetTransform(&ident);
+        dc.BeginDraw();
+        dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+        for (i, &wt) in taps.iter().enumerate() {
+            let d = (i as i32 - r) as f32;
+            let (dx, dy) = if horiz { (d, 0.0) } else { (0.0, d) };
+            let dest = D2D_RECT_F { left: dx, top: dy, right: dx + w as f32, bottom: dy + h as f32 };
+            dc.DrawBitmap(from, Some(&dest), wt, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src), None);
+        }
+        dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        let ok = dc.EndDraw(None, None).is_ok();
+        dc.SetTarget(None);
+        ok
+    }
+}
+
+/// A picture the device context can draw into.
+fn tb_bitmap(dc: &ID2D1DeviceContext, w: u32, h: u32) -> Option<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe { dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props).ok() }
+}
+
+impl<'a> Painter<'a> {
+    /// Whether blurs are real Gaussian blurs (the setting) or the quick shrink-and-stretch kind.
+    pub fn true_blur(&self) -> bool {
+        self.res.true_blur
+    }
+
+    /// Text blurred by `sigma` (logical px). The text is drawn small into a spare picture, blurred
+    /// there with a real Gaussian and stretched back, so a big blur costs little.
+    pub fn text_blurred(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32) {
+        if s.is_empty() || style.color.a * self.alpha <= 0.001 {
+            return;
+        }
+        if sigma * self.scale < 0.6 || !self.blur_text(s, r, style, sigma) {
+            self.text(s, r, style);
+        }
+    }
+
+    fn blur_text(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32) -> bool {
+        let sp = sigma * self.scale;
+        let k = ((sp / 2.5).log2().floor().max(0.0) as u32).min(4);
+        let f = (1u32 << k) as f32;
+        let sc2 = self.scale / f;
+        let m = (sigma * 2.8).ceil();
+        let reg = Rect::new(r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m);
+        let w = ((reg.w * sc2).ceil() as u32 + 2).clamp(2, 2048);
+        let h = ((reg.h * sc2).ceil() as u32 + 2).clamp(2, 2048);
+        let dc2 = self.res.dc.clone();
+        if !self.res.tb.as_ref().is_some_and(|t| t.0 >= w && t.1 >= h) {
+            let (cw, ch) = (w.div_ceil(64) * 64, h.div_ceil(64) * 64);
+            let (Some(a), Some(b)) = (tb_bitmap(&dc2, cw, ch), tb_bitmap(&dc2, cw, ch)) else { return false };
+            self.res.tb = Some((cw, ch, a, b));
+        }
+        let Some((_, _, a, b)) = self.res.tb.clone() else { return false };
+        unsafe {
+            dc2.SetTarget(&a);
+            dc2.BeginDraw();
+            dc2.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            {
+                let mut p = Painter::new(dc2.clone(), self.gfx, &mut *self.res, sc2, -reg.x * sc2, -reg.y * sc2);
+                p.text(s, r, style);
+            }
+            let ok = dc2.EndDraw(None, None).is_ok();
+            dc2.SetTarget(None);
+            if !ok {
+                return false;
+            }
+        }
+        let taps = gauss_taps(sp / f);
+        let (Ok(ab), Ok(bb)) = (a.cast::<ID2D1Bitmap>(), b.cast::<ID2D1Bitmap>()) else { return false };
+        if !gauss_pass(&dc2, &ab, &b, w, h, &taps, true) || !gauss_pass(&dc2, &bb, &a, w, h, &taps, false) {
+            return false;
+        }
+        let dest =
+            D2D_RECT_F { left: reg.x, top: reg.y, right: reg.x + w as f32 / sc2, bottom: reg.y + h as f32 / sc2 };
+        let src = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+        unsafe {
+            self.dc.DrawBitmap(
+                &ab,
+                Some(&dest),
+                self.alpha,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&src),
+                None,
+            );
+        }
+        true
+    }
+}
+
+impl Res {
+    /// Real Gaussian blurs on (true) or the quick shrink-and-stretch blur (false).
+    pub fn set_true_blur(&mut self, on: bool) {
+        self.true_blur = on;
     }
 }
 
@@ -2038,7 +2282,18 @@ fn make_shadow_bitmap(dc: &ID2D1DeviceContext, corner_n: f32) -> Option<ID2D1Bit
 /// The Alcove notch silhouette as a list of points: exactly the shape `notch_path` draws (ears, narrowing
 /// walls, squircle bottom corners) when `steps` is 20, so a shadow built from it fits with no gap.
 #[allow(clippy::too_many_arguments)]
-fn notch_outline(x0: f32, x1: f32, h: f32, r: f32, ex: f32, ey: f32, tp: f32, cn: f32, en: f32, steps: usize) -> Vec<(f32, f32)> {
+fn notch_outline(
+    x0: f32,
+    x1: f32,
+    h: f32,
+    r: f32,
+    ex: f32,
+    ey: f32,
+    _tp: f32,
+    cn: f32,
+    en: f32,
+    steps: usize,
+) -> Vec<(f32, f32)> {
     let se = |n: f32, i: usize| {
         let t = i as f32 / steps as f32 * std::f32::consts::FRAC_PI_2;
         (t.cos().max(0.0).powf(2.0 / n), t.sin().max(0.0).powf(2.0 / n))
@@ -2051,27 +2306,19 @@ fn notch_outline(x0: f32, x1: f32, h: f32, r: f32, ex: f32, ey: f32, tp: f32, cn
             v.push((x0 - ex + ex * c, ey - ey * s));
         }
     }
-    v.push((x0 + tp, h - r));
+    // the walls run straight down to the bottom corners
+    v.push((x0, h - r));
     if r > 0.0 {
         for i in 1..=steps {
             let (c, s) = se(cn, i);
-            v.push((x0 + tp + r - r * c, h - r + r * s));
+            v.push((x0 + r - r * c, h - r + r * s));
         }
     }
-    let (xa, xb) = (x0 + tp + r, x1 - tp - r);
-    // a very slight arc along the bottom edge: it sags a little, lowest in the middle
-    let sag = if cn > 2.05 && h > 20.0 { ((xb - xa) * 0.0075).clamp(0.8, 3.5) } else { 0.0 };
-    if sag > 0.0 && xb - xa > 24.0 {
-        for j in 1..16 {
-            let u = j as f32 / 16.0;
-            v.push((xa + (xb - xa) * u, h + sag * 4.0 * u * (1.0 - u)));
-        }
-    }
-    v.push((xb, h));
+    v.push((x1 - r, h));
     if r > 0.0 {
         for i in 1..=steps {
             let (c, s) = se(cn, i);
-            v.push((x1 - tp - r + r * s, h - r + r * c));
+            v.push((x1 - r + r * s, h - r + r * c));
         }
     }
     v.push((x1, ey));
@@ -2156,6 +2403,79 @@ impl PathBuilder {
     }
 
     /// Closed rounded-rect figure. Opposite windings punch holes (winding fill).
+    /// A rounded rectangle with smooth corners (Apple's continuous corners, full smoothing): each corner starts
+    /// curving two radii from it and eases all the way into the corner, so the bend has no sudden start.
+    /// Where there is no room (a capsule), the smoothing shrinks until the corner is a plain round one. Clockwise.
+    pub fn smooth_rounded_rect(&self, r: Rect, radius: f32) {
+        self.smooth_outline(r, radius, false);
+    }
+
+    /// The same outline, counter-clockwise (for the hole of a ring).
+    pub fn smooth_rounded_rect_ccw(&self, r: Rect, radius: f32) {
+        self.smooth_outline(r, radius, true);
+    }
+
+    fn smooth_outline(&self, r: Rect, radius: f32, ccw: bool) {
+        const SMOOTH: f32 = 1.0;
+        let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+        if rad <= 0.01 {
+            self.rounded_rect(r, 0.0, !ccw);
+            return;
+        }
+        // how far along each edge the corner reaches, and its smoothing, within the room there is
+        let budget = r.w.min(r.h) * 0.5;
+        let s = SMOOTH.min((budget / rad - 1.0).max(0.0));
+        let p = ((1.0 + s) * rad).min(budget);
+        let arc = 90.0 * (1.0 - s);
+        let arc_len = (arc * 0.5).to_radians().sin() * rad * std::f32::consts::SQRT_2;
+        let alpha = (90.0 - arc) * 0.5;
+        let p34 = rad * (alpha * 0.5).to_radians().tan();
+        let beta = 45.0 * s;
+        let c = p34 * beta.to_radians().cos();
+        let d = c * beta.to_radians().tan();
+        let b = ((p - arc_len - c - d) / 3.0).max(0.0);
+        let a = 2.0 * b;
+        // one corner in its own frame: u along the edge it comes from, v along the edge it goes to; `at` maps it
+        // into place. Points are (distance from the corner along the first edge, along the second).
+        let corner = |at: &dyn Fn(f32, f32) -> (f32, f32), first: bool| {
+            // from the first edge, a curve into the arc, the arc, and a curve out to the second edge
+            let pts = [(p, 0.0), (p - a, 0.0), (p - a - b, 0.0), (p - a - b - c, d)];
+            let end = (d, p - a - b - c);
+            let out = [(0.0, p - a - b), (0.0, p - a), (0.0, p)];
+            let (x0, y0) = at(pts[0].0, pts[0].1);
+            if first {
+                self.move_to(x0, y0);
+            } else {
+                self.line_to(x0, y0);
+            }
+            let c1 = at(pts[1].0, pts[1].1);
+            let c2 = at(pts[2].0, pts[2].1);
+            let e1 = at(pts[3].0, pts[3].1);
+            self.cubic_to(c1.0, c1.1, c2.0, c2.1, e1.0, e1.1);
+            let e2 = at(end.0, end.1);
+            if s < 0.999 {
+                self.arc_to(e2.0, e2.1, rad, !ccw);
+            }
+            let o1 = at(out[0].0, out[0].1);
+            let o2 = at(out[1].0, out[1].1);
+            let o3 = at(out[2].0, out[2].1);
+            self.cubic_to(o1.0, o1.1, o2.0, o2.1, o3.0, o3.1);
+        };
+        let (l, t, rt, bt) = (r.x, r.y, r.right(), r.bottom());
+        if !ccw {
+            corner(&|u, v| (rt - u, t + v), true);
+            corner(&|u, v| (rt - v, bt - u), false);
+            corner(&|u, v| (l + u, bt - v), false);
+            corner(&|u, v| (l + v, t + u), false);
+        } else {
+            corner(&|u, v| (l + u, t + v), true);
+            corner(&|u, v| (l + v, bt - u), false);
+            corner(&|u, v| (rt - u, bt - v), false);
+            corner(&|u, v| (rt - v, t + u), false);
+        }
+        self.close();
+    }
+
     pub fn rounded_rect(&self, r: Rect, radius: f32, clockwise: bool) {
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
         let (l, t, rt, b) = (r.x, r.y, r.right(), r.bottom());
@@ -2242,16 +2562,26 @@ const EAR_N: f32 = 2.3;
 /// An ear is taller than it is wide: about 2.2 times on the small closed notch, easing to about 1.36 times
 /// on a tall open one (measured from the reference).
 fn ear_tall(h: f32) -> f32 {
-    2.2 - 0.84 * ((h - 40.0) / 80.0).clamp(0.0, 1.0)
+    2.2 - 1.05 * ((h - 40.0) / 80.0).clamp(0.0, 1.0)
 }
 /// How far (in px, per side) the side walls of a tall Alcove notch lean inward by the bottom.
-pub const WALL_TAPER: f32 = 2.0;
+pub const WALL_TAPER: f32 = 0.0;
 pub fn wall_taper(h: f32) -> f32 {
     if crate::ui::look_alcove() {
         ((h - 70.0) / 90.0).clamp(0.0, 1.0) * WALL_TAPER
     } else {
         0.0
     }
+}
+
+/// The corner curve of the open Alcove notch is much squarer than that of the small closed one: measured from
+/// the reference, a superellipse with n = 3.1 on the closed notch and about 7.07 on the big open one.
+const OPEN_CORNER_N: f32 = 5.9;
+/// `n` for a bottom corner of radius `r` (px): eases from the closed shape to the open one as the radius grows.
+pub fn corner_n(r: f32) -> f32 {
+    let k = ((r - 14.0) / 26.0).clamp(0.0, 1.0);
+    let k = k * k * (3.0 - 2.0 * k);
+    CORNER_N + (OPEN_CORNER_N - CORNER_N) * k
 }
 
 /// Notch silhouette: flush with the top edge, concave "ears" where it meets
@@ -2263,12 +2593,37 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
     let h = body.h.max(1.0);
     let r = bottom_radius.min(body.w * 0.5).min(h - ear.min(h * 0.5)).max(0.0);
     let e = ear.min(h * 0.5).max(0.0);
+    // Dynamic Island: a floating body, rounded on all four corners
+    if crate::ui::island() {
+        let rr = bottom_radius.min(body.w * 0.5).min(h * 0.5).max(0.0);
+        return p.path(|b| {
+            b.move_to(x0, rr);
+            b.line_to(x0, h - rr);
+            if rr > 0.0 {
+                b.arc_to(x0 + rr, h, rr, false);
+            }
+            b.line_to(x1 - rr, h);
+            if rr > 0.0 {
+                b.arc_to(x1, h - rr, rr, false);
+            }
+            b.line_to(x1, rr);
+            if rr > 0.0 {
+                b.arc_to(x1 - rr, 0.0, rr, false);
+            }
+            b.line_to(x0 + rr, 0.0);
+            if rr > 0.0 {
+                b.arc_to(x0, rr, rr, false);
+            }
+            b.close();
+        });
+    }
     // (a full half-circle, the round bubbles, stays a circle)
     if crate::ui::look_alcove() && r * 2.0 < body.w - 0.5 {
         let ex = e;
         let ey = (e * ear_tall(h)).min(h * 0.5);
         let r = r.min(h - ey).max(0.0);
-        let tp = wall_taper(h);
+        let _tp = wall_taper(h);
+        let cn = corner_n(r);
         const STEPS: usize = 20;
         // a point a quarter of the way round a superellipse: (cos^(2/n), sin^(2/n)) for t in 0..1
         let se = |n: f32, i: usize| {
@@ -2284,20 +2639,21 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
                     b.line_to(x0 - ex + ex * c, ey - ey * s);
                 }
             }
-            b.line_to(x0 + tp, h - r);
+            // the walls run straight down to the bottom corners
+            b.line_to(x0, h - r);
             if r > 0.0 {
                 // bottom left
                 for i in 1..=STEPS {
-                    let (c, s) = se(CORNER_N, i);
-                    b.line_to(x0 + tp + r - r * c, h - r + r * s);
+                    let (c, s) = se(cn, i);
+                    b.line_to(x0 + r - r * c, h - r + r * s);
                 }
             }
-            b.line_to(x1 - tp - r, h);
+            b.line_to(x1 - r, h);
             if r > 0.0 {
                 // bottom right
                 for i in 1..=STEPS {
-                    let (c, s) = se(CORNER_N, i);
-                    b.line_to(x1 - tp - r + r * s, h - r + r * c);
+                    let (c, s) = se(cn, i);
+                    b.line_to(x1 - r + r * s, h - r + r * c);
                 }
             }
             b.line_to(x1, ey);
@@ -2333,4 +2689,59 @@ pub fn notch_path(p: &Painter, body: Rect, bottom_radius: f32, ear: f32) -> Opti
         }
         b.close();
     })
+}
+
+impl<'a> Painter<'a> {
+    /// A rounded outline of `width` lit along the diagonal from the top left to the bottom right corner of `r`:
+    /// `stops` are (position 0..1 along that diagonal, color). The outline is built once per size and cached.
+    pub fn stroke_rounded_lit(&self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
+        if self.alpha <= 0.001 || r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
+            return;
+        }
+        let Some(dc1) = &self.dc1 else { return };
+        let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
+        let key: RKey = (9, q(r.w), q(r.h), q(rad), q(width));
+        let mut buf = [D2D1_GRADIENT_STOP::default(); 8];
+        let n = stops.len().min(buf.len());
+        for (slot, (pos, c)) in buf.iter_mut().zip(stops) {
+            *slot = D2D1_GRADIENT_STOP { position: *pos, color: d2c(c.alpha(self.alpha)) };
+        }
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, 0.0), endPoint: v2(r.w, r.h) };
+        let frame = self.res.frame;
+        let mut cache = self.res.realizations.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
+            let Some(g) = self.path(|b| {
+                let (w, ht, rd, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
+                let local = Rect::new(0.0, 0.0, w, ht);
+                b.rounded_rect(local.expand(h), rd + h, true);
+                let inner = local.inset(h);
+                if inner.w > 0.0 && inner.h > 0.0 {
+                    b.rounded_rect(inner, (rd - h).max(0.0), false);
+                }
+            }) else {
+                return;
+            };
+            let tol = D2D1_DEFAULT_FLATTENING_TOLERANCE / self.scale.max(1.0);
+            let Ok(real) = (unsafe { dc1.CreateFilledGeometryRealization(&g, tol) }) else { return };
+            e.insert((real, frame));
+        }
+        let entry = cache.get_mut(&key).unwrap();
+        entry.1 = frame;
+        let at = Matrix3x2::translation(r.x, r.y) * self.local * self.base;
+        let restore = self.local * self.base;
+        unsafe {
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &buf[..n],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
+            self.dc.SetTransform(&at);
+            dc1.DrawGeometryRealization(&entry.0, &brush);
+            self.dc.SetTransform(&restore);
+        }
+    }
 }

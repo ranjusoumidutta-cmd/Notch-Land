@@ -361,16 +361,24 @@ fn slider_row(
     if hot {
         ui.hot = true;
     }
-    let grow = ui.glide(gkey(tag, 1), if hot { 1.0 } else { 0.0 });
     let shown = match drag.or(tap) {
         Some(v) => v,
         None => ui.glide(gkey(tag, 2), level.clamp(0.0, 1.0)),
     };
-    let th = 10.0 + 2.0 * grow;
-    let tr = Rect::new(track.x, track.cy() - th * 0.5, track.w, th);
-    ui.p.fill_rounded(tr, th * 0.5, Color::white(0.14));
-    let fill = if muted { Color::white(0.35) } else { Color::white(0.97) };
-    ui.p.fill_rounded(Rect::new(tr.x, tr.y, (tr.w * shown).max(th), th), th * 0.5, fill);
+    // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
+    let lift = ui.spring(gkey(tag, 3), if drag.is_some() { 1.0 } else { 0.0 }, 0.22, 1.0);
+    let fill = if muted { Color::white(0.35) } else { crate::modules::widgets::GLASS_BLUE };
+    let tr = Rect::new(track.x, track.cy() - 3.0, track.w, 6.0);
+    crate::modules::widgets::glass_slider(
+        ui.p,
+        tr,
+        shown,
+        lift,
+        fill,
+        Color::white(0.14),
+        (26.0, 18.0),
+        crate::modules::widgets::PANEL_BEHIND,
+    );
 
     // the percentage
     let label = if muted { "Muted".to_string() } else { format!("{:.0}%", shown * 100.0) };

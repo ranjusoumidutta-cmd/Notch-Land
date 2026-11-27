@@ -13,8 +13,9 @@
 use std::ffi::c_void;
 
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, CAPTUREBLT, DIB_RGB_COLORS, HGDIOBJ, ROP_CODE, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, DIB_RGB_COLORS, HALFTONE, HGDIOBJ,
+    ROP_CODE, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -209,7 +210,10 @@ pub fn ring_sum(s: &Shot, sh: Shape) -> u64 {
     let mid = t.mid > 0.01 && ((sh.band > 0.0 && sh.fade > 0.004) || sh.clear > 0.004);
     let int_top = if sh.clear > 0.004 { sh.top } else { sh.bottom - sh.band };
     let (y0, full_from) = if mid {
-        (y0.min(((int_top - pad).floor() as i32).clamp(sy0, sy1)), (sh.bottom - band as f32).min(int_top).floor() as i32)
+        (
+            y0.min(((int_top - pad).floor() as i32).clamp(sy0, sy1)),
+            (sh.bottom - band as f32).min(int_top).floor() as i32,
+        )
     } else {
         (y0, (sh.bottom - band as f32).floor() as i32)
     };
@@ -389,8 +393,8 @@ pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
     let (fan_c, fan_h) = ((sh.left + sh.right) * 0.5, ((sh.right - sh.left) * 0.5).max(1.0));
     let r = sh.radius.max(2.0 * sc).min((sh.right - sh.left) * 0.5);
     let reach = r + t.reach * sc; // how far up the sides it is drawn, fading out toward the top
-    // The middle: wherever the notch is even a little see-through (the strip along the bottom, or
-    // the whole notch when the panel opacity is below 100 %) the glass carries on across it.
+                                  // The middle: wherever the notch is even a little see-through (the strip along the bottom, or
+                                  // the whole notch when the panel opacity is below 100 %) the glass carries on across it.
     let mid = t.mid > 0.01 && ((sh.band > 0.0 && sh.fade > 0.004) || sh.clear > 0.004);
     // the corners rise exactly as high as the strip along the bottom and fade out with it, so the
     // edge is even all the way across (without the strip they stay within the curve)
@@ -428,7 +432,7 @@ pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
     let cell = if hybrid && !everywhere { 2_usize } else { 1 };
     let fine_d = if hybrid && !everywhere { width * t.sharp } else { f32::MAX };
     // the corner curve of the Alcove notch is a superellipse (see `gfx::notch_path`); elsewhere a circle
-    let sq_n = if crate::ui::look_alcove() { crate::gfx::CORNER_N } else { 2.0 };
+    let sq_n = if crate::ui::look_alcove() { crate::gfx::corner_n(r / sc.max(0.01)) } else { 2.0 };
     // distance inside the edge, the direction pointing out of the notch, and the corner weight
     let geom = |x: f32, y: f32| -> (f32, f32, f32, f32) {
         if y > cb && (x < cl || x > cr) {
@@ -669,7 +673,10 @@ pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
             let row = &shot.px[ri * shot.w..(ri + 1) * shot.w];
             for (k, o) in out[a..b].iter_mut().enumerate() {
                 let p = row[(col0 + (a + k) as i32).clamp(0, last) as usize];
-                let v = a24 | (ch(((p >> 16) & 255) as f32) << 16) | (ch(((p >> 8) & 255) as f32) << 8) | ch((p & 255) as f32);
+                let v = a24
+                    | (ch(((p >> 16) & 255) as f32) << 16)
+                    | (ch(((p >> 8) & 255) as f32) << 8)
+                    | ch((p & 255) as f32);
                 *o = if hl > 0.0 { lift(v, hl) } else { v };
             }
         } else {
@@ -731,7 +738,7 @@ pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
             let (a, b) = (a as usize, b as usize + 1);
             // the row must really look alike across the span: same glass at both ends and the middle
             let at = |i: usize| params(x0 as f32 + i as f32 + 0.5, y);
-            let Some((al, ox, oy, bk)) = at((a + b) / 2) else { continue };
+            let Some((al, ox, oy, _bk)) = at((a + b) / 2) else { continue };
             let same = |p: Option<(f32, f32, f32, f32)>| {
                 p.is_some_and(|(a2, x2, y2, b2)| a2 == al && x2 == 0.0 && y2 == 0.0 && (b2 - bl).abs() < 1e-3)
             };
@@ -836,7 +843,8 @@ pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
             return;
         }
         let cw = w.div_ceil(cell);
-        let (a_end, b_start) = if yc >= full_from { (w, w) } else { (side.min(w), w.saturating_sub(side).max(side.min(w))) };
+        let (a_end, b_start) =
+            if yc >= full_from { (w, w) } else { (side.min(w), w.saturating_sub(side).max(side.min(w))) };
         let mut done = (usize::MAX, 0usize);
         if cell == 1 && rows == 1 {
             if let Some(&(a, b)) = deep_spans.get(bj) {
@@ -1103,4 +1111,137 @@ pub fn bar_rim(x: i32, y: i32, bw: i32, bh: i32, radius: f32, scale: f32, t: Tun
         }
     }
     Some(BarRim { sum, rim: Some(Rim { x0, y0, w, h, step: 1, px }) })
+}
+
+/// The blurred screen behind the cards of the top bar, as ONE small picture (the cards are `(x, y, w, h, corner
+/// radius)` in screen pixels). The screen under all of them is copied already made 4 times smaller (the system
+/// does that part), blurred (a blur of that size looks the same and costs a sixteenth) and made richer in colour.
+/// The picture is at (`x0`, `y0`) in SCREEN pixels, each pixel of it stands for 4 x 4; the graphics card stretches
+/// it smoothly and cuts it to each card's rounded shape when it is drawn. `prev` is a fingerprint of the last
+/// copy: when the screen under the cards has not changed, nothing is made (None). Meant for a background thread.
+pub fn live_blur(cards: &[(i32, i32, i32, i32, f32)], scale: f32, prev: &mut u64) -> Option<Rim> {
+    const D: usize = 4;
+    if cards.is_empty() {
+        return None;
+    }
+    // three box blurs of half width `b` blur like one Gaussian with a spread of about `b`
+    let b = ((13.0 * scale.max(0.5) / D as f32).round() as usize).max(1);
+    let m = (3 * b * D) as i32;
+    let (mut ux0, mut uy0, mut ux1, mut uy1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for &(x, y, w, h, _) in cards {
+        ux0 = ux0.min(x);
+        uy0 = uy0.min(y);
+        ux1 = ux1.max(x + w);
+        uy1 = uy1.max(y + h);
+    }
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (gx0, gy0) = ((ux0 - m).max(vx), (uy0 - m).max(vy));
+    let (gx1, gy1) = ((ux1 + m).min(vx + vw), (uy1 + m).min(vy + vh));
+    // a whole number of 4 x 4 blocks
+    let (lw, lh) = (((gx1 - gx0) / D as i32).max(0) as usize, ((gy1 - gy0) / D as i32).max(0) as usize);
+    if lw < 2 || lh < 2 {
+        return None;
+    }
+    let mut a = grab_small(gx0, gy0, (lw * D) as i32, (lh * D) as i32, lw as i32, lh as i32)?;
+    // has the screen under the cards changed?
+    let mut sum = 0xcbf2_9ce4_8422_2325_u64;
+    for &v in a.iter().step_by(3) {
+        sum = (sum ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if sum == *prev {
+        return None;
+    }
+    *prev = sum;
+    let mut t = vec![0u8; a.len()];
+    for _ in 0..3 {
+        for row in 0..lh {
+            box_line(&a, &mut t, row * lw * 4, lw, 4, b);
+        }
+        for col in 0..lw {
+            box_line(&t, &mut a, col * 4, lh, lw * 4, b);
+        }
+    }
+    // richer colour, a touch darker (opaque pixels: the card's own tint goes on top when it is drawn)
+    let px: Vec<u32> = a
+        .chunks_exact(4)
+        .map(|c| {
+            let (bl, gr, rd) = (c[0] as f32, c[1] as f32, c[2] as f32);
+            let luma = 0.2126 * rd + 0.7152 * gr + 0.0722 * bl;
+            let lift = |v: f32| ((luma + (v - luma) * 1.35) * 0.94).clamp(0.0, 255.0) as u32;
+            0xFF00_0000 | lift(rd) << 16 | lift(gr) << 8 | lift(bl)
+        })
+        .collect();
+    Some(Rim { x0: gx0, y0: gy0, w: lw, h: lh, step: D, px })
+}
+
+/// A piece of the screen at (`x`, `y`), `w` x `h`, copied already shrunk to `lw` x `lh` (the system averages the
+/// pixels while it copies, so little is left to do afterwards). Blue, green, red and a spare byte for each pixel.
+fn grab_small(x: i32, y: i32, w: i32, h: i32, lw: i32, lh: i32) -> Option<Vec<u8>> {
+    if !(8..=4096).contains(&w) || !(8..=2400).contains(&h) || lw < 2 || lh < 2 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let hdc = CreateCompatibleDC(Some(screen));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: lw,
+                biHeight: -lh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let out = match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) => {
+                let mut got = None;
+                if !bits.is_null() {
+                    let old = SelectObject(hdc, HGDIOBJ(bmp.0));
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = StretchBlt(hdc, 0, 0, lw, lh, Some(screen), x, y, w, h, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+                    let len = lw as usize * lh as usize * 4;
+                    got = Some(std::slice::from_raw_parts(bits as *const u8, len).to_vec());
+                    SelectObject(hdc, old);
+                }
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                got
+            }
+            Err(_) => None,
+        };
+        let _ = DeleteDC(hdc);
+        ReleaseDC(None, screen);
+        out
+    }
+}
+
+/// One box blur pass along a line of `n` pixels that lie `step` bytes apart (the colours only; the ends are
+/// repeated), from `src` to `dst`.
+fn box_line(src: &[u8], dst: &mut [u8], start: usize, n: usize, step: usize, b: usize) {
+    let width = (2 * b + 1) as u32;
+    let last = n as isize - 1;
+    for c in 0..3 {
+        let at = |i: isize| src[start + i.clamp(0, last) as usize * step + c] as u32;
+        let mut sum: u32 = 0;
+        for i in -(b as isize)..=(b as isize) {
+            sum += at(i);
+        }
+        for i in 0..n as isize {
+            dst[start + i as usize * step + c] = ((sum + width / 2) / width) as u8;
+            sum = sum + at(i + b as isize + 1) - at(i - b as isize);
+        }
+    }
 }

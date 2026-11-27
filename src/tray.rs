@@ -28,6 +28,7 @@ pub const CMD_BLUR: u32 = 301;
 pub const CMD_HOVER: u32 = 302;
 pub const CMD_FULLSCREEN: u32 = 303;
 pub const CMD_SETTINGS: u32 = 403;
+pub const CMD_ISLAND: u32 = 404;
 pub const CMD_EDIT_CONFIG: u32 = 400;
 pub const CMD_OPEN_FOLDER: u32 = 401;
 pub const CMD_RELOAD: u32 = 402;
@@ -43,6 +44,7 @@ pub struct MenuState {
     pub blur: bool,
     pub hover: bool,
     pub hide_fullscreen: bool,
+    pub island: bool,
 }
 
 pub struct Tray {
@@ -157,10 +159,10 @@ fn build(s: &MenuState) -> HMENU {
         append(menu, CMD_HOVER, "Expand on hover", s.hover);
         append(menu, CMD_BLUR, "Glass blur", s.blur);
         append(menu, CMD_FULLSCREEN, "Hide in fullscreen apps", s.hide_fullscreen);
+        append(menu, CMD_ISLAND, "Dynamic Island mode", s.island);
         append(menu, CMD_AUTOSTART, "Start with Windows", s.autostart);
         separator(menu);
         append(menu, CMD_SETTINGS, "Settings\u{2026}", false);
-        append(menu, CMD_EDIT_CONFIG, "Edit settings…", false);
         append(menu, CMD_OPEN_FOLDER, "Open settings folder", false);
         append(menu, CMD_RELOAD, "Reload settings", false);
         separator(menu);

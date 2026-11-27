@@ -13,13 +13,11 @@
 
 pub mod ai;
 pub mod alcove_launcher;
-pub mod mixer;
 pub mod battery;
 pub mod bluetooth;
 pub mod calendar;
 pub mod clipboard;
 pub mod control;
-pub mod traylist;
 pub mod devices;
 pub mod downloads;
 pub mod gemini;
@@ -27,6 +25,7 @@ pub mod greeting;
 pub mod locks;
 pub mod media;
 pub mod mirror;
+pub mod mixer;
 pub mod notes;
 pub mod notifications;
 pub mod osd;
@@ -36,6 +35,7 @@ pub mod settings;
 pub mod shelf;
 pub mod stats;
 pub mod timer;
+pub mod traylist;
 pub mod voice;
 pub mod weather;
 pub mod widgets;
@@ -319,7 +319,9 @@ pub enum SystemEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
-    Enter { shift: bool },
+    Enter {
+        shift: bool,
+    },
     Backspace,
     Delete,
     Left,
@@ -383,6 +385,10 @@ pub trait Module {
     fn draw_card(&mut self, ui: &mut Ui, r: Rect) {}
 
     fn has_page(&self) -> bool {
+        false
+    }
+    /// True when the page has nothing to show right now (it is then left out of the pages).
+    fn page_empty(&self) -> bool {
         false
     }
     /// Preferred page content height for the given width.

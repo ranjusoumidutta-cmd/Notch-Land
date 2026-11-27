@@ -190,6 +190,10 @@ impl Module for Timer {
             let t = now + Duration::from_millis(step);
             next = Some(next.map_or(t, |n| n.min(t)));
         }
+        if crate::remind::active_timer().is_some() {
+            let at = now + Duration::from_millis(1000);
+            next = Some(next.map_or(at, |n| n.min(at)));
+        }
         next
     }
 
@@ -231,6 +235,16 @@ impl Module for Timer {
                 priority: 35,
                 left: Slot::Icon(Icon::Timer, SW_COLOR),
                 right: Slot::Text(fmt_stopwatch(self.sw_elapsed(), false), SW_COLOR),
+                wing: 1.75,
+                page: Some(ID),
+            });
+        }
+        // a timer started from the search bar (or by asking Siri)
+        if let Some((frac, left)) = crate::remind::active_timer() {
+            return Some(Activity {
+                priority: 40,
+                left: Slot::Ring(Some(frac), TIMER_COLOR),
+                right: Slot::Text(fmt_countdown(Duration::from_secs(left)), TIMER_COLOR),
                 wing: 1.75,
                 page: Some(ID),
             });
@@ -426,11 +440,11 @@ impl Module for Timer {
                     let (cxi, cyi) = ((i % cols) as f32, (i / cols) as f32);
                     let b = Rect::new(right.x + cxi * (cw + gap), right.y + 16.0 + cyi * (ch + gap), cw, ch);
                     let label = if *m >= 60 { format!("{}h", m / 60) } else { format!("{m} min") };
-                    if (if al {
+                    if if al {
                         crate::alcove::chip(ui, b, &label, None, false)
                     } else {
                         ui.pill_button(b, &label, None, ButtonStyle::filled(Color::white(0.09)))
-                    }) {
+                    } {
                         self.start(Duration::from_secs(*m as u64 * 60));
                     }
                 }

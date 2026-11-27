@@ -232,7 +232,11 @@ fn take(prev: &mut Prev) -> Snap {
                         }
                     }
                     ticks.insert(pid, mine);
-                    let p = by_name.entry(key).or_insert_with(|| Proc { name: name.clone(), locked: protected(&name), ..Default::default() });
+                    let p = by_name.entry(key).or_insert_with(|| Proc {
+                        name: name.clone(),
+                        locked: protected(&name),
+                        ..Default::default()
+                    });
                     p.mem += used;
                     p.cpu += share;
                     p.count += 1;
@@ -330,8 +334,11 @@ pub fn score(name: &str, q: &str) -> Option<u32> {
 /// nothing typed: the ones using the most memory.
 pub fn rank(procs: &[Proc], q: &str) -> Vec<usize> {
     let q = q.trim().to_lowercase();
-    let mut v: Vec<(usize, u32)> = procs.iter().enumerate().filter_map(|(i, p)| score(&p.name, &q).map(|s| (i, s))).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(procs[b.0].mem.cmp(&procs[a.0].mem)).then(procs[a.0].name.cmp(&procs[b.0].name)));
+    let mut v: Vec<(usize, u32)> =
+        procs.iter().enumerate().filter_map(|(i, p)| score(&p.name, &q).map(|s| (i, s))).collect();
+    v.sort_by(|a, b| {
+        b.1.cmp(&a.1).then(procs[b.0].mem.cmp(&procs[a.0].mem)).then(procs[a.0].name.cmp(&procs[b.0].name))
+    });
     v.into_iter().map(|(i, _)| i).collect()
 }
 

@@ -12,6 +12,7 @@ use std::any::Any;
 use std::time::Instant;
 
 use super::bluetooth::Bluetooth;
+use super::mirror::Mirror;
 use super::traylist::TrayList;
 use super::wifi::Wifi;
 use super::{CardSize, Cx, Key, Module, ModuleId, SystemEvent};
@@ -30,6 +31,8 @@ pub struct ControlCenter {
     wifi: Wifi,
     bt: Bluetooth,
     tray: TrayList,
+    /// The camera view (the Mirror tab, Alcove only).
+    mirror: Mirror,
     /// 0 = Wi-Fi, 1 = Bluetooth, 2 = Tray.
     tab: usize,
     /// The tab drawn last time (to notice when Tray is opened).
@@ -41,7 +44,16 @@ pub struct ControlCenter {
 
 impl ControlCenter {
     pub fn new() -> Self {
-        Self { wifi: Wifi::new(), bt: Bluetooth::new(), tray: TrayList::new(), tab: 0, shown: 0, pos: 0.0, last: Instant::now() }
+        Self {
+            wifi: Wifi::new(),
+            bt: Bluetooth::new(),
+            tray: TrayList::new(),
+            mirror: Mirror::in_control(),
+            tab: 0,
+            shown: 0,
+            pos: 0.0,
+            last: Instant::now(),
+        }
     }
 }
 
@@ -65,6 +77,7 @@ impl Module for ControlCenter {
         self.wifi.stop();
         self.bt.stop();
         self.tray.stop();
+        self.mirror.stop();
     }
 
     fn on_message(&mut self, msg: Box<dyn Any + Send>, cx: &mut Cx) {
@@ -72,22 +85,29 @@ impl Module for ControlCenter {
             self.wifi.on_message(msg, cx);
         } else if Bluetooth::accepts(&msg) {
             self.bt.on_message(msg, cx);
+        } else if Mirror::accepts(&msg) {
+            self.mirror.on_message(msg, cx);
         }
     }
 
     fn on_system(&mut self, ev: &SystemEvent, cx: &mut Cx) {
         self.wifi.on_system(ev, cx);
         self.bt.on_system(ev, cx);
+        self.mirror.on_system(ev, cx);
     }
 
     fn next_tick(&self) -> Option<Instant> {
-        self.tray.deadline()
+        match (self.tray.deadline(), self.mirror.next_tick()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn on_tick(&mut self, cx: &mut Cx) {
         if self.tray.finish(Instant::now()) {
             cx.fx.redraw = true;
         }
+        self.mirror.on_tick(cx);
     }
 
     fn glance(&self) -> Option<(Icon, String)> {
@@ -146,9 +166,10 @@ impl Module for ControlCenter {
     }
 
     fn page_height(&self, w: f32) -> f32 {
-        let h = [self.wifi.page_height(w), self.bt.page_height(w), self.tray.page_height(w)];
-        let t = self.pos.clamp(0.0, 2.0);
-        let i = (t.floor() as usize).min(1);
+        let h =
+            [self.wifi.page_height(w), self.bt.page_height(w), self.tray.page_height(w), self.mirror.page_height(w)];
+        let t = self.pos.clamp(0.0, 3.0);
+        let i = (t.floor() as usize).min(2);
         BAR_H + BAR_GAP + h[i] + (h[i + 1] - h[i]) * (t - i as f32)
     }
 
@@ -167,7 +188,13 @@ impl Module for ControlCenter {
         let dt = ui.now.saturating_duration_since(self.last).as_secs_f32().min(0.05);
         self.last = ui.now;
         let target = self.tab as f32;
-        if (self.pos - target).abs() < 0.003 {
+        if crate::ui::look_alcove() {
+            // Alcove: the lists settle with a little spring
+            self.pos = ui.page_spring(crate::ui::gkey("control-pos", 0), target);
+            if self.pos != target {
+                ui.fx.layout_changed = true;
+            }
+        } else if (self.pos - target).abs() < 0.003 {
             self.pos = target;
         } else {
             self.pos += (target - self.pos) * (1.0 - (-dt * 13.0).exp());
@@ -179,15 +206,31 @@ impl Module for ControlCenter {
         // --- the two buttons ---------------------------------------------------
         let bar = Rect::new(r.x, r.y, r.w, BAR_H);
         if crate::ui::look_alcove() {
-            // two capsules; the open one is white
+            // capsules; the open one has a soft pill that slides (with a little spring) to the one you pick.
+            // Mirror is the fourth tab: the camera opens right here.
+            let items =
+                [(Icon::Wifi, "Wi-Fi"), (Icon::Bluetooth, "Bluetooth"), (Icon::Grid, "Tray"), (Icon::Camera, "Mirror")];
+            let n = if ui.cfg.modules.is_enabled("mirror") { 4 } else { 3 };
+            let mut rects = [Rect::new(0.0, 0.0, 0.0, 0.0); 4];
             let mut x = bar.x;
-            for (i, (icon, label)) in [(Icon::Wifi, "Wi-Fi"), (Icon::Bluetooth, "Bluetooth"), (Icon::Grid, "Tray")].iter().enumerate() {
+            for (i, (icon, label)) in items.iter().enumerate().take(n) {
                 let w = crate::alcove::chip_w(ui, label, Some(*icon)) + 10.0;
-                let b = Rect::new(x, bar.y + 4.0, w, 30.0);
-                if crate::alcove::tab_chip(ui, b, label, Some(*icon), self.tab == i) {
+                rects[i] = Rect::new(x, bar.y + 4.0, w, 30.0);
+                x += w + 8.0;
+            }
+            let mono = crate::ui::mono_icons();
+            if mono {
+                let sp = ui.page_spring(crate::ui::gkey("control-pill", 0), self.tab as f32);
+                let i0 = (sp.floor().max(0.0) as usize).min(n - 2);
+                let k = sp - i0 as f32;
+                let (a, b) = (rects[i0], rects[i0 + 1]);
+                let pill = Rect::new(a.x + (b.x - a.x) * k, a.y, a.w + (b.w - a.w) * k, a.h);
+                ui.p.fill_rounded(pill, pill.h * 0.5, Color::white(0.12));
+            }
+            for (i, (icon, label)) in items.iter().enumerate().take(n) {
+                if crate::alcove::tab_chip_over(ui, rects[i], label, Some(*icon), self.tab == i, mono) {
                     self.tab = i;
                 }
-                x += w + 8.0;
             }
         } else {
             // minimal: two quiet labels over a hairline, with one blue beam gliding under the open one
@@ -195,7 +238,9 @@ impl Module for ControlCenter {
             ui.p.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), Color::white(0.07));
             let bx = bar.x + self.pos * half + half * 0.5;
             ui.p.fill_rounded(Rect::new(bx - 22.0, bar.bottom() - 2.5, 44.0, 2.5), 1.25, palette::BLUE);
-            for (i, (icon, label)) in [(Icon::Wifi, "Wi-Fi"), (Icon::Bluetooth, "Bluetooth"), (Icon::Grid, "Tray")].iter().enumerate() {
+            for (i, (icon, label)) in
+                [(Icon::Wifi, "Wi-Fi"), (Icon::Bluetooth, "Bluetooth"), (Icon::Grid, "Tray")].iter().enumerate()
+            {
                 let b = Rect::new(bar.x + i as f32 * half, bar.y, half, bar.h);
                 if ui.hovered(b) {
                     ui.hot = true;
@@ -213,9 +258,13 @@ impl Module for ControlCenter {
             }
         }
         // wheel over the buttons: down = next, up = previous
+        let last = if crate::ui::look_alcove() && ui.cfg.modules.is_enabled("mirror") { 3 } else { 2 };
+        if self.tab > last {
+            self.tab = 0;
+        }
         let wheel = ui.wheel(bar);
         if wheel < 0.0 {
-            self.tab = (self.tab + 1).min(2);
+            self.tab = (self.tab + 1).min(last);
         } else if wheel > 0.0 {
             self.tab = self.tab.saturating_sub(1);
         }
@@ -228,7 +277,7 @@ impl Module for ControlCenter {
         let area = Rect::new(r.x, bar.bottom() + BAR_GAP, r.w, (r.h - BAR_H - BAR_GAP).max(0.0));
         let step = area.w + 28.0;
         ui.p.push_clip(area);
-        for i in 0..3usize {
+        for i in 0..4usize {
             let d = i as f32 - self.pos;
             let al = crate::ui::look_alcove();
             // Alcove: the lists move up and down and fade, like the pages do
@@ -247,7 +296,8 @@ impl Module for ControlCenter {
             match i {
                 0 => self.wifi.draw_page(ui, sub),
                 1 => self.bt.draw_page(ui, sub),
-                _ => self.tray.draw_page(ui, sub),
+                2 => self.tray.draw_page(ui, sub),
+                _ => self.mirror.draw_page(ui, sub),
             }
             ui.interactive = was;
             ui.p.alpha = alpha;
@@ -255,6 +305,10 @@ impl Module for ControlCenter {
         ui.p.pop_clip();
         if self.tab != 2 {
             super::traylist::clear_tiles();
+        }
+        // the camera goes off as soon as you settle on another tab
+        if settled && self.tab != 3 {
+            self.mirror.stop();
         }
     }
 }

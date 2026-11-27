@@ -297,7 +297,10 @@ impl SettingsWin {
                 hot: false,
                 interactive: true,
             };
-            page.draw_page(&mut ui, Rect::new(PAD, PAD, (self.w - 2.0 * PAD).max(100.0), (self.h - 2.0 * PAD).max(100.0)));
+            page.draw_page(
+                &mut ui,
+                Rect::new(PAD, PAD, (self.w - 2.0 * PAD).max(100.0), (self.h - 2.0 * PAD).max(100.0)),
+            );
         }
         if let Err(e) = self.host.end_draw() {
             crate::log!("settings window: end_draw failed: {e}");

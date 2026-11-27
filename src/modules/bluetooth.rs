@@ -47,7 +47,7 @@ use crate::ui::{ButtonStyle, Ui};
 use crate::util::{palette, Color, Rect};
 
 /// Height of the list of devices: two rows of cards, the rest scrolls.
-const ALC_LIST: f32 = 116.0;
+const ALC_LIST: f32 = 134.0;
 const ID: ModuleId = "control";
 const IS_CONNECTED: &str = "System.Devices.Aep.IsConnected";
 const CONTAINER: &str = "System.Devices.Aep.ContainerId";
@@ -302,7 +302,7 @@ impl Module for Bluetooth {
 
     fn page_height(&self, _w: f32) -> f32 {
         if crate::ui::look_alcove() {
-            return 48.0 + 12.0 + ALC_LIST;
+            return 32.0 + 12.0 + ALC_LIST;
         }
         HEADER_H + 12.0 + LIST_H
     }
@@ -630,6 +630,10 @@ enum Ev {
     Quit,
 }
 
+/// The paired devices by name and whether each is connected (for the Bluetooth menu of the top bar); None until the
+/// device watcher has read them.
+pub static DEVICES: std::sync::Mutex<Option<Vec<(String, bool)>>> = std::sync::Mutex::new(None);
+
 struct Endpoint {
     name: String,
     connected: bool,
@@ -694,6 +698,18 @@ fn worker(rx: Receiver<Ev>, tx: Sender<Ev>, bus: Bus) {
                     set_connected(&mut eps, &id, false, ready, &bus);
                 }
                 eps.remove(&id);
+            }
+        }
+        if ready {
+            // the list for the top bar: one row per name (a device can show up twice, classic and low energy)
+            let mut by: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+            for e in eps.values() {
+                if !e.name.trim().is_empty() {
+                    *by.entry(e.name.clone()).or_insert(false) |= e.connected;
+                }
+            }
+            if let Ok(mut g) = DEVICES.lock() {
+                *g = Some(by.into_iter().collect());
             }
         }
     }
@@ -1159,7 +1175,7 @@ mod tests {
 impl Bluetooth {
     /// Alcove: a status strip, then the devices as soft cards, two to a row.
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect) {
-        // one quiet white instead of blue: a connected device is simply the brightest tile
+        // one quiet white instead of blue: a connected device is a lit card with a white badge
         let accent = Color::white(0.92);
         let connected = self.devices.len();
         let live_status = self.status.clone().filter(|(_, at, _)| at.elapsed() < Duration::from_secs(8));
@@ -1173,23 +1189,24 @@ impl Bluetooth {
                     (_, 1) => "1 device connected".to_string(),
                     (_, n) => format!("{n} devices connected"),
                 },
-                palette::TEXT,
+                palette::TEXT_DIM,
             ),
         };
         if hint_on {
-            head_text.push_str("  ·  tap for Windows settings");
+            head_text.push_str("  \u{b7}  tap for Windows settings");
         }
         if live_status.is_none() && self.status.is_some() {
             self.status = None;
             self.settings_hint = false;
         }
-        let head = Rect::new(r.x, r.y, r.w, 48.0);
-        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { accent };
-        let (refresh, toggled) = crate::alcove::status_tile(
+        let head = Rect::new(r.x, r.y, r.w, 32.0);
+        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { palette::BLUE };
+        let (refresh, toggled, note) = crate::alcove::net_head(
             ui,
             head,
             Icon::Bluetooth,
             tint,
+            "Bluetooth",
             &head_text,
             head_col,
             self.radio_on,
@@ -1204,7 +1221,7 @@ impl Bluetooth {
                 self.send(Ctl::Radio(!on));
             }
         }
-        if hint_on && ui.clicked(Rect::new(head.x + 48.0, head.y, head.w - 150.0, head.h)) {
+        if hint_on && ui.clicked(note) {
             shell_open("ms-settings:bluetooth");
         }
 
@@ -1218,21 +1235,17 @@ impl Bluetooth {
             return;
         }
         if self.found.is_empty() {
-            let msg = if self.scanning { "Looking for devices…" } else { "No devices found" };
+            let msg = if self.scanning { "Looking for devices\u{2026}" } else { "No devices found" };
             crate::alcove::empty(ui, area, Icon::Bluetooth, msg);
             return;
         }
-        let gap = 10.0;
-        let pitch = 62.0;
-        let cw = (area.w - gap) * 0.5;
-        let rows = self.found.len().div_ceil(2);
-        let shown = crate::alcove::scroll_rows(ui, area, &mut self.scroll, rows as f32 * pitch - 8.0, pitch, "bt-list");
+        let (cw, gap) = (150.0, 8.0);
+        let off = crate::alcove::scroll_x(ui, area, self.found.len() as f32 * (cw + gap) - gap, "bt-scroll");
         ui.p.push_clip(area);
         let mut action: Option<Ctl> = None;
         for (i, f) in self.found.iter().enumerate() {
-            let (c, rw) = (i % 2, i / 2);
-            let card = Rect::new(area.x + c as f32 * (cw + gap), area.y + rw as f32 * pitch - shown, cw, pitch - 8.0);
-            if card.bottom() < area.y || card.y > area.bottom() {
+            let card = Rect::new(area.x + i as f32 * (cw + gap) - off, area.y, cw, area.h);
+            if card.right() < area.x - 4.0 || card.x > area.right() + 4.0 {
                 continue;
             }
             let live = f.connected || self.devices.values().any(|d| d.name == f.name);
@@ -1240,42 +1253,41 @@ impl Bluetooth {
             if hover {
                 ui.hot = true;
             }
-            let bg = if live {
-                Color::white(if hover { 0.26 } else { 0.2 })
-            } else {
-                Color::white(if hover { 0.12 } else { 0.07 })
-            };
-            ui.p.fill_rounded(card, 26.0, bg);
-            let ic = Rect::centered(card.x + 31.0, card.cy(), 38.0, 38.0);
-            ui.p.icon(f.kind.icon(), ic.inset(10.0), if live { Color::white(1.0) } else { Color::white(0.75) });
+            crate::alcove::net_card(ui, card, hover, live);
+            let ic = Rect::centered(card.x + 38.0, card.y + 38.0, 44.0, 44.0);
+            crate::alcove::net_badge(ui, ic, live, 600 + i);
+            ui.p.icon(f.kind.icon(), ic.inset(12.0), if live { palette::INK } else { Color::white(0.85) });
             let battery = if live { self.battery_of(&f.name) } else { None };
-            let right_w = if battery.is_some() { 50.0 } else { 14.0 };
-            let tx = card.x + 60.0;
-            let tw = (card.right() - tx - right_w - 8.0).max(0.0);
-            ui.p.text(&f.name, Rect::new(tx, card.y + 8.0, tw, 20.0), &TextStyle::new(14.0, palette::TEXT).semibold());
+            let tw = card.w - 28.0;
+            ui.p.text(
+                &f.name,
+                Rect::new(card.x + 16.0, card.bottom() - 54.0, tw, 20.0),
+                &TextStyle::new(14.0, palette::TEXT).semibold(),
+            );
             let (sub, subc) = if live {
-                ("Connected", Color::white(0.9))
+                (
+                    match battery {
+                        Some(b) => format!("Connected \u{b7} {b}%"),
+                        None => "Connected".to_string(),
+                    },
+                    Color::white(0.9),
+                )
             } else if f.paired {
-                ("Paired", palette::TEXT_DIM)
+                ("Paired".to_string(), palette::TEXT_DIM)
             } else {
-                ("Available", palette::TEXT_FAINT)
+                ("Available".to_string(), palette::TEXT_FAINT)
             };
-            ui.p.text(sub, Rect::new(tx, card.y + 28.0, tw, 18.0), &TextStyle::new(12.0, subc));
+            ui.p.text(&sub, Rect::new(card.x + 16.0, card.bottom() - 34.0, tw, 18.0), &TextStyle::new(12.0, subc));
             if let Some(b) = battery {
                 crate::alcove::battery_glyph(
                     ui,
-                    Rect::new(card.right() - 56.0, card.y + 10.0, 34.0, 16.0),
+                    Rect::new(card.right() - 52.0, card.y + 30.0, 34.0, 16.0),
                     b as f32 / 100.0,
                     false,
                 );
-                ui.p.text(
-                    &format!("{b}%"),
-                    Rect::new(card.right() - 62.0, card.y + 28.0, 46.0, 18.0),
-                    &TextStyle::new(12.0, Color::white(0.85)).semibold().right(),
-                );
             }
             if self.busy.as_deref() == Some(f.id.as_str()) {
-                ui.ring_spin(card.right() - 24.0, card.cy(), 20.0, 3.0, accent);
+                ui.ring_spin(card.right() - 26.0, card.y + 38.0, 20.0, 3.0, accent);
                 ui.animate();
                 continue;
             }
@@ -1284,7 +1296,7 @@ impl Bluetooth {
                 && !live
                 && crate::alcove::round_button(
                     ui,
-                    Rect::new(card.right() - 38.0, card.cy() - 14.0, 28.0, 28.0),
+                    Rect::new(card.right() - 42.0, card.y + 24.0, 28.0, 28.0),
                     Icon::Trash,
                     false,
                 );
@@ -1300,6 +1312,7 @@ impl Bluetooth {
                 });
             }
         }
+        crate::alcove::fade_cut_cards(ui);
         ui.p.pop_clip();
         if let Some(a) = action {
             self.busy = match &a {

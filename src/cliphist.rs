@@ -35,6 +35,9 @@ struct Rec {
     bmp: Option<Arc<Vec<u8>>>,
     /// Tells two images of the same size apart.
     sig: u64,
+    /// Kept at the front (pinned), starred, and filed under a tab (0 none, 1 Work, 2 Personal).
+    pinned: bool,
+    fav: bool,
 }
 
 struct Store {
@@ -56,6 +59,14 @@ pub struct Row {
     pub summary: String,
     pub age_secs: u64,
     pub thumb: Option<ImageData>,
+    /// The words (the first 400 letters, line breaks kept) or the names of the files, one to a line.
+    pub text: String,
+    /// How many letters the text has, or how many files.
+    pub chars: usize,
+    /// The size of an image.
+    pub dims: (u32, u32),
+    pub pinned: bool,
+    pub fav: bool,
 }
 
 fn fingerprint(b: &[u8]) -> u64 {
@@ -95,8 +106,16 @@ pub fn add(content: Content, bmp: Option<&[u8]>) -> u64 {
     let bmp = bmp.filter(|b| b.len() <= MAX_IMAGE).map(|b| Arc::new(b.to_vec()));
     let id = s.next;
     s.next += 1;
-    s.recs.insert(0, Rec { id, content, at: Instant::now(), thumb: None, bmp, sig });
-    s.recs.truncate(MAX_ITEMS);
+    s.recs.insert(0, Rec { id, content, at: Instant::now(), thumb: None, bmp, sig, pinned: false, fav: false });
+    // the oldest go first, but a pinned one stays
+    while s.recs.len() > MAX_ITEMS {
+        match s.recs.iter().rposition(|r| !r.pinned) {
+            Some(i) => {
+                s.recs.remove(i);
+            }
+            None => break,
+        }
+    }
     let mut total = 0usize;
     for r in s.recs.iter_mut() {
         if let Some(b) = &r.bmp {
@@ -142,8 +161,26 @@ pub fn rows(filter: &str) -> Vec<Row> {
         if !f.is_empty() && !hay.contains(&f) {
             continue;
         }
-        out.push(Row { id: r.id, code, summary, age_secs: r.at.elapsed().as_secs(), thumb: r.thumb.clone() });
+        let (text, chars, dims) = match &r.content {
+            Content::Text(t) => (t.chars().take(400).collect::<String>(), t.chars().count(), (0, 0)),
+            Content::Files(fl) => (fl.iter().map(|p| file_name(p)).collect::<Vec<_>>().join("\n"), fl.len(), (0, 0)),
+            Content::Image { w, h } => (String::new(), 0, (*w, *h)),
+        };
+        out.push(Row {
+            id: r.id,
+            code,
+            summary,
+            age_secs: r.at.elapsed().as_secs(),
+            thumb: r.thumb.clone(),
+            text,
+            chars,
+            dims,
+            pinned: r.pinned,
+            fav: r.fav,
+        });
     }
+    // pinned items stay in front
+    out.sort_by_key(|r| !r.pinned);
     out
 }
 
@@ -164,6 +201,23 @@ pub fn remove(id: u64) {
 
 pub fn clear() {
     store().recs.clear();
+}
+
+/// Everything goes except what is pinned.
+pub fn clear_unpinned() {
+    store().recs.retain(|r| r.pinned);
+}
+
+pub fn toggle_pin(id: u64) {
+    if let Some(r) = store().recs.iter_mut().find(|r| r.id == id) {
+        r.pinned = !r.pinned;
+    }
+}
+
+pub fn toggle_fav(id: u64) {
+    if let Some(r) = store().recs.iter_mut().find(|r| r.id == id) {
+        r.fav = !r.fav;
+    }
 }
 
 /// Put an item back on the clipboard. False when that is not possible (a very big image).

@@ -312,6 +312,7 @@ impl Module for Weather {
         };
         let isz = (r.h - 8.0).clamp(14.0, 26.0);
         draw_condition(ui.p, d.cond, Rect::new(inner.x, r.cy() - isz * 0.5, isz, isz), d.night);
+        glass_tick(ui);
         let tx = inner.x + isz + 8.0;
         let temp = format!("{:.0}°", d.temp);
         let (tw, _) = ui.p.measure(&temp, &TextStyle::new(14.0, palette::TEXT).semibold().display());
@@ -329,7 +330,7 @@ impl Module for Weather {
 
     fn page_height(&self, _w: f32) -> f32 {
         if crate::ui::look_alcove() {
-            268.0
+            212.0
         } else {
             238.0
         }
@@ -369,6 +370,7 @@ impl Module for Weather {
         let now = Rect::new(r.x, r.y, r.w, top_h);
         let ix = now.x + 6.0;
         draw_condition(ui.p, d.cond, Rect::new(ix, now.y + 4.0, 64.0, 64.0), d.night);
+        glass_tick(ui);
         let temp = format!("{:.0}{}", d.temp, self.unit());
         let tstyle = TextStyle::new(50.0, palette::TEXT).semibold().display();
         let (tw, _) = ui.p.measure(&temp, &tstyle);
@@ -429,6 +431,7 @@ impl Module for Weather {
                 &TextStyle::new(12.0, palette::TEXT_DIM).semibold().center(),
             );
             draw_condition(ui.p, day.cond, Rect::centered(inner.cx(), c.y + 42.0, 30.0, 30.0), false);
+            glass_tick(ui);
             ui.tick_range(
                 Rect::new(inner.x, c.y + 66.0, inner.w, 8.0),
                 (day.lo - lo_all) / span,
@@ -460,60 +463,56 @@ impl Weather {
     /// Alcove: the place, the big temperature and the details on the left of the big icon, and the
     /// next eight hours as a quiet row of columns underneath.
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect, d: &Forecast) {
-        let isz = 92.0;
-        draw_condition(ui.p, d.cond, Rect::new(r.x + 6.0, r.y + 34.0, isz, isz), d.night);
-        let tx = r.x + isz + 34.0;
-        let tw = (r.right() - tx).max(60.0);
-        ui.p.text(&d.place, Rect::new(tx, r.y, tw, 24.0), &TextStyle::new(18.0, palette::TEXT).semibold());
+        // 291 weather: the place and the sky, the temperature, today's high and low, the next hours
+        let (head, rest) = r.split_top(30.0, 8.0);
+        crate::alcove::title(ui, head, Icon::Cloud, palette::TEXT, &d.place, d.cond.label());
+        let main = Rect::new(rest.x, rest.y, rest.w, 76.0);
+        draw_condition(ui.p, d.cond, Rect::new(main.x + 2.0, main.y + 6.0, 62.0, 62.0), d.night);
+        glass_tick(ui);
         ui.p.text(
-            &format!("{:.0}°", d.temp),
-            Rect::new(tx, r.y + 22.0, tw, 66.0),
-            &TextStyle::new(58.0, palette::TEXT).weight(700),
+            &format!("{:.0}\u{b0}", d.temp),
+            Rect::new(main.x + 82.0, main.y, 170.0, 76.0),
+            &TextStyle::new(58.0, palette::TEXT).weight(600),
         );
-        ui.p.text(d.cond.label(), Rect::new(tx, r.y + 90.0, tw, 22.0), &TextStyle::new(17.0, palette::TEXT).semibold());
-        let mut y = r.y + 116.0;
         if let Some(day) = d.days.first() {
-            ui.p.text(
-                &format!("H: {:.0}°  L: {:.0}°", day.hi, day.lo),
-                Rect::new(tx, y, tw, 18.0),
-                &TextStyle::new(12.5, palette::TEXT_DIM).medium(),
-            );
-            y += 19.0;
+            let x0 = (main.right() - 120.0).max(main.x + 260.0);
+            let w0 = (main.right() - x0).max(40.0);
+            for (k, (name, v)) in [("High", day.hi), ("Low", day.lo)].iter().enumerate() {
+                let line = Rect::new(x0, main.y + 14.0 + k as f32 * 26.0, w0, 22.0);
+                ui.p.text(name, line, &TextStyle::new(12.5, palette::TEXT_FAINT));
+                ui.p.text(&format!("{v:.0}\u{b0}"), line, &TextStyle::new(15.0, palette::TEXT_DIM).medium().right());
+            }
         }
-        let wind_unit = if d.imperial { "mph" } else { "km/h" };
-        ui.p.text(
-            &format!("Feels: {:.0}°     Wind: {:.0} {wind_unit}", d.feels, d.wind),
-            Rect::new(tx, y, tw, 18.0),
-            &TextStyle::new(12.0, palette::TEXT_FAINT),
-        );
-
-        // the next hours
-        if d.hours.is_empty() {
+        // the next hours, a quiet row under one hairline
+        let n = d.hours.len().min(6);
+        if n == 0 {
             return;
         }
-        let top = r.y + 168.0;
-        ui.p.text(
-            "HOURLY FORECAST",
-            Rect::new(r.x + 2.0, top, 220.0, 14.0),
-            &TextStyle::new(11.0, palette::TEXT_FAINT).semibold(),
-        );
+        ui.p.fill_rect(Rect::new(rest.x + 2.0, main.bottom() + 4.0, (rest.w - 4.0).max(0.0), 1.0), Color::white(0.07));
+        let tile = Rect::new(rest.x, main.bottom() + 8.0, rest.w, (rest.bottom() - main.bottom() - 8.0).max(0.0));
         let h24 = crate::app::clock_parts().3.is_empty();
-        let cw = r.w / d.hours.len() as f32;
-        let y0 = top + 24.0;
-        for (i, hr) in d.hours.iter().enumerate() {
-            let c = Rect::new(r.x + i as f32 * cw, y0, cw, 76.0);
+        let inner = tile.inset_xy(10.0, 0.0);
+        let cw = inner.w / n as f32;
+        let oy = ((tile.h - 78.0) * 0.5).max(0.0);
+        for (i, hr) in d.hours.iter().take(n).enumerate() {
+            let c = Rect::new(inner.x + i as f32 * cw, tile.y + oy, cw, (tile.h - oy).max(0.0));
             let label = if h24 {
                 format!("{:02}", hr.hour)
             } else {
                 let h12 = if hr.hour % 12 == 0 { 12 } else { hr.hour % 12 };
                 format!("{h12}{}", if hr.hour >= 12 { "PM" } else { "AM" })
             };
-            ui.p.text(&label, Rect::new(c.x, c.y, c.w, 16.0), &TextStyle::new(12.0, palette::TEXT_DIM).medium().center());
-            draw_condition(ui.p, hr.cond, Rect::centered(c.cx(), c.y + 36.0, 28.0, 28.0), hr.night);
             ui.p.text(
-                &format!("{:.0}°", hr.temp),
-                Rect::new(c.x, c.y + 54.0, c.w, 20.0),
-                &TextStyle::new(15.0, palette::TEXT).semibold().center(),
+                &label,
+                Rect::new(c.x, c.y + 6.0, c.w, 16.0),
+                &TextStyle::new(11.5, palette::TEXT_FAINT).medium().center(),
+            );
+            draw_condition(ui.p, hr.cond, Rect::centered(c.cx(), c.y + 38.0, 26.0, 26.0), hr.night);
+            glass_tick(ui);
+            ui.p.text(
+                &format!("{:.0}\u{b0}", hr.temp),
+                Rect::new(c.x, c.y + 56.0, c.w, 20.0),
+                &TextStyle::new(14.5, palette::TEXT).medium().center(),
             );
         }
     }
@@ -534,7 +533,18 @@ fn draw_condition(p: &mut Painter, cond: Cond, r: Rect, night: bool) {
         Cond::Snow => Sky::Snow,
         Cond::Storm => Sky::Storm,
     };
+    if crate::gfx::glass_sky::enabled() {
+        crate::gfx::glass_sky::draw(p, sky, r, night);
+        return;
+    }
     icons::sky(p, sky, r, night, Color::white(0.92), palette::BLUE);
+}
+
+/// Ask for frames while the glass icons are moving.
+pub fn glass_tick(ui: &mut Ui) {
+    if crate::gfx::glass_sky::animating() {
+        ui.animate_slow();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -564,13 +574,26 @@ fn worker(rx: Receiver<Cmd>, bus: Bus) {
                         }
                     }
                 }
-                let res = (|| {
-                    if place.as_ref().is_none_or(|(c, _)| *c != city) {
-                        place = Some((city.clone(), geocode(&city)?));
+                let mut res: Result<Forecast, String> = Err(String::new());
+                for attempt in 0..3 {
+                    res = (|| {
+                        if place.as_ref().is_none_or(|(c, _)| *c != city) {
+                            place = Some((city.clone(), geocode(&city)?));
+                        }
+                        let p = &place.as_ref().ok_or("no place")?.1;
+                        forecast(p, imperial)
+                    })();
+                    // a dropped connection or a busy server often works a moment later
+                    match &res {
+                        Err(e) if attempt < 2 && !e.starts_with("couldn't find") => {
+                            std::thread::sleep(Duration::from_millis(900));
+                        }
+                        _ => break,
                     }
-                    let p = &place.as_ref().ok_or("no place")?.1;
-                    forecast(p, imperial)
-                })();
+                }
+                if let Err(e) = &res {
+                    crate::log!("weather: {e}");
+                }
                 match res {
                     Ok(f) => bus.to_module(ID, WMsg::Data(f)),
                     Err(e) => bus.to_module(ID, WMsg::Error(e)),
@@ -582,12 +605,27 @@ fn worker(rx: Receiver<Cmd>, bus: Bus) {
 
 fn get_json(url: &str) -> Result<Value, String> {
     let cancel = AtomicBool::new(false);
-    let headers = [("User-Agent", "DynamicNotch/0.1".to_string())];
-    let (status, body) = http::fetch("GET", url, &headers, &[], Timeouts::DEFAULT, 512 * 1024, &cancel)?;
-    if status != 200 {
-        return Err(format!("weather service returned HTTP {status}"));
-    }
+    let headers = [("User-Agent", "NotchLand/3.0 (Windows notch app)".to_string())];
+    let body = match http::fetch("GET", url, &headers, &[], Timeouts(8_000, 8_000, 10_000, 20_000), 512 * 1024, &cancel)
+    {
+        Ok((200, body)) => body,
+        Ok((status, _)) => return Err(format!("weather service returned HTTP {status}")),
+        // this program's own connection failed (a firewall rule for the app, a proxy): the curl that
+        // ships with Windows is a different program and often gets through
+        Err(e) => curl_get(url).ok_or_else(|| format!("{e} ({})", url.split('/').nth(2).unwrap_or("weather")))?,
+    };
     serde_json::from_slice(&body).map_err(|_| "unexpected answer from the weather service".to_string())
+}
+
+/// The answer of `curl.exe` (part of Windows 10 and 11) for a plain GET, or None.
+fn curl_get(url: &str) -> Option<Vec<u8>> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("curl.exe")
+        .args(["-sS", "-L", "--max-time", "15", "-A", "DynamicNotch/0.1", url])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
 
 fn url_encode(s: &str) -> String {
@@ -602,7 +640,7 @@ fn url_encode(s: &str) -> String {
 }
 
 /// "Springfield, IL" → search "Springfield", prefer the hit whose region or country mentions "IL".
-fn geocode(city: &str) -> Result<Place, String> {
+fn geocode_om(city: &str) -> Result<Place, String> {
     let (name, hint) = match city.split_once(',') {
         Some((n, h)) => (n.trim(), h.trim().to_lowercase()),
         None => (city.trim(), String::new()),
@@ -631,7 +669,7 @@ fn geocode(city: &str) -> Result<Place, String> {
     })
 }
 
-fn forecast(p: &Place, imperial: bool) -> Result<Forecast, String> {
+fn forecast_om(p: &Place, imperial: bool) -> Result<Forecast, String> {
     let units = if imperial { "temperature_unit=fahrenheit&wind_speed_unit=mph" } else { "wind_speed_unit=kmh" };
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
@@ -669,7 +707,8 @@ fn forecast(p: &Place, imperial: bool) -> Result<Forecast, String> {
     let hourly = |k: &str| v.pointer(&format!("/hourly/{k}")).and_then(Value::as_array).cloned().unwrap_or_default();
     let (h_times, h_temps, h_codes, h_day) =
         (hourly("time"), hourly("temperature_2m"), hourly("weather_code"), hourly("is_day"));
-    let now_hour = v.pointer("/current/time").and_then(Value::as_str).and_then(|t| t.get(..13)).unwrap_or("").to_string();
+    let now_hour =
+        v.pointer("/current/time").and_then(Value::as_str).and_then(|t| t.get(..13)).unwrap_or("").to_string();
     let mut hours = Vec::new();
     for (i, t) in h_times.iter().enumerate() {
         let t = t.as_str().unwrap_or("");
@@ -696,6 +735,211 @@ fn forecast(p: &Place, imperial: bool) -> Result<Forecast, String> {
         wind: cur("wind_speed_10m").unwrap_or(0.0),
         cond: Cond::from_code(cur("weather_code").unwrap_or(3.0) as u32),
         night: cur("is_day").is_some_and(|d| d < 0.5),
+        days,
+        hours,
+        imperial,
+    })
+}
+
+// ---- 294: a second weather source (MET Norway) and a second place search (OpenStreetMap) ----
+
+static MET_FIRST: AtomicBool = AtomicBool::new(false);
+static OSM_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Try the main source, then the other one; whichever worked last time goes first, so a blocked
+/// service costs a single slow try instead of one on every refresh.
+fn either<T>(
+    flag: &AtomicBool,
+    a: &dyn Fn() -> Result<T, String>,
+    b: &dyn Fn() -> Result<T, String>,
+) -> Result<T, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let swap = flag.load(Relaxed);
+    let (p, q) = if swap { (b, a) } else { (a, b) };
+    match p() {
+        Ok(v) => Ok(v),
+        Err(e) if e.starts_with("couldn't find") => Err(e),
+        Err(e1) => match q() {
+            Ok(v) => {
+                flag.store(!swap, Relaxed);
+                Ok(v)
+            }
+            Err(e2) => Err(if swap { e2 } else { e1 }),
+        },
+    }
+}
+
+fn geocode(city: &str) -> Result<Place, String> {
+    either(&OSM_FIRST, &|| geocode_om(city), &|| geocode_osm(city))
+}
+
+fn forecast(p: &Place, imperial: bool) -> Result<Forecast, String> {
+    either(&MET_FIRST, &|| forecast_om(p, imperial), &|| forecast_met(p, imperial))
+}
+
+/// OpenStreetMap's place search ("Springfield, IL" works as typed).
+fn geocode_osm(city: &str) -> Result<Place, String> {
+    let url = format!(
+        "https://nominatim.openstreetmap.org/search?q={}&format=jsonv2&limit=3&accept-language=en",
+        url_encode(city.trim())
+    );
+    let v = get_json(&url)?;
+    let r = v.as_array().and_then(|a| a.first()).ok_or_else(|| format!("couldn't find “{city}”"))?;
+    let num = |k: &str| r.get(k).and_then(Value::as_str).and_then(|x| x.parse::<f64>().ok());
+    let fallback = city.split(',').next().unwrap_or(city).trim();
+    Ok(Place {
+        name: r.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(fallback).to_string(),
+        lat: num("lat").ok_or("bad location")?,
+        lon: num("lon").ok_or("bad location")?,
+    })
+}
+
+/// Days since 1970-01-01 for a calendar date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The calendar date (year, month, day) of a day count since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// "2026-11-17T18:00:00Z" → seconds since 1970 (UTC).
+fn parse_utc(t: &str) -> Option<i64> {
+    let n = |a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
+    Some(days_from_civil(n(0, 4)?, n(5, 7)?, n(8, 10)?) * 86_400 + n(11, 13)? * 3600 + n(14, 16)? * 60)
+}
+
+/// This PC's offset from UTC in seconds (the forecast times are shown in the PC's own time).
+fn local_offset_secs() -> i64 {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    let local = days_from_civil(i64::from(st.wYear), i64::from(st.wMonth), i64::from(st.wDay)) * 86_400
+        + i64::from(st.wHour) * 3600
+        + i64::from(st.wMinute) * 60
+        + i64::from(st.wSecond);
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    ((local - utc) as f64 / 900.0).round() as i64 * 900
+}
+
+/// MET Norway's symbol names ("partlycloudy_day", "lightrain", …) as a condition.
+fn symbol_cond(s: &str) -> Cond {
+    let s = s.split('_').next().unwrap_or(s);
+    if s.contains("thunder") {
+        Cond::Storm
+    } else if s.contains("snow") || s.contains("sleet") {
+        Cond::Snow
+    } else if s == "lightrain" || s == "lightrainshowers" {
+        Cond::Drizzle
+    } else if s.contains("rain") {
+        Cond::Rain
+    } else {
+        match s {
+            "clearsky" | "fair" => Cond::Clear,
+            "partlycloudy" => Cond::PartlyCloudy,
+            "fog" => Cond::Fog,
+            _ => Cond::Cloudy,
+        }
+    }
+}
+
+/// The forecast from MET Norway (api.met.no): free, no key, worldwide, very dependable.
+fn forecast_met(p: &Place, imperial: bool) -> Result<Forecast, String> {
+    struct Pt {
+        ts: i64,
+        temp: f32,
+        rh: f32,
+        wind: f32,
+        sym: String,
+    }
+    let url = format!("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={:.4}&lon={:.4}", p.lat, p.lon);
+    let v = get_json(&url)?;
+    let series = v.pointer("/properties/timeseries").and_then(Value::as_array).ok_or("no forecast in the answer")?;
+    let off = local_offset_secs();
+    let pts: Vec<Pt> = series
+        .iter()
+        .filter_map(|e| {
+            let ts = parse_utc(e.get("time")?.as_str()?)? + off;
+            let d = e.pointer("/data/instant/details")?;
+            let g = |k: &str| d.get(k).and_then(Value::as_f64);
+            let sym = e
+                .pointer("/data/next_1_hours/summary/symbol_code")
+                .or_else(|| e.pointer("/data/next_6_hours/summary/symbol_code"))
+                .and_then(Value::as_str)
+                .unwrap_or("cloudy")
+                .to_string();
+            Some(Pt {
+                ts,
+                temp: g("air_temperature")? as f32,
+                rh: g("relative_humidity").unwrap_or(0.0) as f32,
+                wind: g("wind_speed").unwrap_or(0.0) as f32,
+                sym,
+            })
+        })
+        .collect();
+    let cur = pts.first().ok_or("no temperature in the answer")?;
+    let t_out = |c: f32| if imperial { c * 9.0 / 5.0 + 32.0 } else { c };
+    let vapour = cur.rh / 100.0 * 6.105 * (17.27 * cur.temp / (237.7 + cur.temp)).exp();
+    let feels = cur.temp + 0.33 * vapour - 0.70 * cur.wind - 4.0;
+    let mut days: Vec<Day> = Vec::new();
+    let (mut this_day, mut noon_gap) = (i64::MIN, i64::MAX);
+    for pt in &pts {
+        let dn = pt.ts.div_euclid(86_400);
+        if dn != this_day {
+            if days.len() == 5 {
+                break;
+            }
+            this_day = dn;
+            noon_gap = i64::MAX;
+            let (y, m, d) = civil_from_days(dn);
+            let label =
+                if days.is_empty() { "Today".to_string() } else { weekday_label(&format!("{y:04}-{m:02}-{d:02}")) };
+            days.push(Day { label, cond: symbol_cond(&pt.sym), hi: pt.temp, lo: pt.temp, rain: None });
+        }
+        let Some(day) = days.last_mut() else { continue };
+        day.hi = day.hi.max(pt.temp);
+        day.lo = day.lo.min(pt.temp);
+        let gap = (pt.ts.rem_euclid(86_400) - 12 * 3600).abs();
+        if gap < noon_gap {
+            noon_gap = gap;
+            day.cond = symbol_cond(&pt.sym);
+        }
+    }
+    for d in &mut days {
+        d.hi = t_out(d.hi);
+        d.lo = t_out(d.lo);
+    }
+    let hours = pts
+        .iter()
+        .take(8)
+        .map(|pt| Hour {
+            hour: (pt.ts.rem_euclid(86_400) / 3600) as u32,
+            cond: symbol_cond(&pt.sym),
+            night: pt.sym.ends_with("_night"),
+            temp: t_out(pt.temp),
+        })
+        .collect();
+    Ok(Forecast {
+        place: p.name.clone(),
+        temp: t_out(cur.temp),
+        feels: t_out(feels),
+        humidity: cur.rh,
+        wind: cur.wind * if imperial { 2.236_94 } else { 3.6 },
+        cond: symbol_cond(&cur.sym),
+        night: cur.sym.ends_with("_night"),
         days,
         hours,
         imperial,

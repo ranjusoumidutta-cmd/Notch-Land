@@ -333,15 +333,7 @@ impl Radial {
             win_px: (0, 0, 0, 0),
             anim: 0.0,
             hover: None,
-            hl: Hl {
-                a: Sp::at(0.0),
-                r0: Sp::at(IN0),
-                r1: Sp::at(IN1),
-                ta: 0.0,
-                tr0: IN0,
-                tr1: IN1,
-                alpha: 0.0,
-            },
+            hl: Hl { a: Sp::at(0.0), r0: Sp::at(IN0), r1: Sp::at(IN1), ta: 0.0, tr0: IN0, tr1: IN1, alpha: 0.0 },
             timer_on: false,
             tracking: false,
             last_tick: Instant::now(),
@@ -483,7 +475,10 @@ impl Radial {
     fn needs_anim(&self) -> bool {
         let open_to = if self.open { 1.0 } else { 0.0 };
         let alpha_to = if self.hover.is_some() { 1.0 } else { 0.0 };
-        self.anim != open_to || self.hl.moving() || self.hl.alpha != alpha_to || self.prog() < 1.0 && self.hover.is_some() && self.open
+        self.anim != open_to
+            || self.hl.moving()
+            || self.hl.alpha != alpha_to
+            || self.prog() < 1.0 && self.hover.is_some() && self.open
     }
 
     /// How far the hold on the slice under the pointer has come (0 to 1; at 1 the app opens).
@@ -738,7 +733,9 @@ impl Radial {
                 let ir = Rect::new(mx - size * 0.5, top, size, size);
                 match icons.get(i).and_then(|o| o.as_ref()) {
                     Some(img) => p.image(img, ir, 11.0, 1.0),
-                    None if slot.target.to_ascii_lowercase().starts_with("ms-settings") => p.icon(Icon::Settings, ir, ink),
+                    None if slot.target.to_ascii_lowercase().starts_with("ms-settings") => {
+                        p.icon(Icon::Settings, ir, ink)
+                    }
                     None => {
                         let ch = slot.name.chars().next().unwrap_or('?').to_uppercase().next().unwrap_or('?');
                         p.glyph(ch, ir, size * 0.8, ink);

@@ -33,7 +33,7 @@ const ROW_H: f32 = 40.0;
 const HEADER_H: f32 = 34.0;
 const LIST_H: f32 = 5.0 * ROW_H;
 /// Alcove: three rows of network cards.
-const ALC_LIST: f32 = 116.0; // two rows of cards, the rest scrolls
+const ALC_LIST: f32 = 134.0; // one row of tall cards, the rest scrolls sideways
 const RESCAN_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
@@ -244,7 +244,7 @@ impl Module for Wifi {
 
     fn page_height(&self, _w: f32) -> f32 {
         if crate::ui::look_alcove() {
-            return 48.0 + 12.0 + ALC_LIST + if self.prompt.is_some() { 50.0 } else { 0.0 };
+            return 32.0 + 12.0 + ALC_LIST + if self.prompt.is_some() { 50.0 } else { 0.0 };
         }
         HEADER_H + 12.0 + LIST_H + if self.prompt.is_some() { 50.0 } else { 0.0 }
     }
@@ -624,7 +624,7 @@ impl Wifi {
     /// Alcove: a status strip, then the networks as soft cards, two to a row.
     /// Returns the area the cards use.
     fn draw_alcove(&mut self, ui: &mut Ui, r: Rect) -> Rect {
-        // one quiet white instead of blue: a connected network is simply the brightest tile
+        // one quiet white instead of blue: a connected network is a lit card with a white badge
         let accent = Color::white(0.92);
         let live_status = self.status.clone().filter(|(_, at, _)| at.elapsed() < Duration::from_secs(5));
         let (head_text, head_col) = match &live_status {
@@ -635,16 +635,25 @@ impl Wifi {
                     (Some(s), _) => format!("Connected to {s}"),
                     _ => "Not connected".to_string(),
                 },
-                palette::TEXT,
+                palette::TEXT_DIM,
             ),
         };
         if live_status.is_none() && self.status.is_some() {
             self.status = None;
         }
-        let head = Rect::new(r.x, r.y, r.w, 48.0);
-        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { accent };
-        let (refresh, toggled) =
-            crate::alcove::status_tile(ui, head, Icon::Wifi, tint, &head_text, head_col, self.radio_on, self.scanning);
+        let head = Rect::new(r.x, r.y, r.w, 32.0);
+        let tint = if self.radio_on == Some(false) { Color::white(0.5) } else { palette::BLUE };
+        let (refresh, toggled, _) = crate::alcove::net_head(
+            ui,
+            head,
+            Icon::Wifi,
+            tint,
+            "Wi-Fi",
+            &head_text,
+            head_col,
+            self.radio_on,
+            self.scanning,
+        );
         if refresh {
             self.scan();
         }
@@ -662,24 +671,18 @@ impl Wifi {
             crate::alcove::empty(ui, area, Icon::Wifi, "Turn Wi-Fi on to see networks");
         } else if self.nets.is_empty() {
             if self.scanning {
-                crate::alcove::empty(ui, area, Icon::Wifi, "Looking for networks…");
+                crate::alcove::empty(ui, area, Icon::Wifi, "Looking for networks\u{2026}");
             } else {
                 crate::alcove::empty(ui, area, Icon::Wifi, "No networks found");
             }
         } else {
-            let gap = 10.0;
-            let pitch = 62.0;
-            let cw = (area.w - gap) * 0.5;
-            let rows = self.nets.len().div_ceil(2);
-            let shown =
-                crate::alcove::scroll_rows(ui, area, &mut self.scroll, rows as f32 * pitch - 8.0, pitch, "wifi-list");
+            let (cw, gap) = (150.0, 8.0);
+            let off = crate::alcove::scroll_x(ui, area, self.nets.len() as f32 * (cw + gap) - gap, "wifi-scroll");
             ui.p.push_clip(area);
             let mut action: Option<Cmd> = None;
             for (i, n) in self.nets.iter().enumerate() {
-                let (c, rw) = (i % 2, i / 2);
-                let card =
-                    Rect::new(area.x + c as f32 * (cw + gap), area.y + rw as f32 * pitch - shown, cw, pitch - 8.0);
-                if card.bottom() < area.y || card.y > area.bottom() {
+                let card = Rect::new(area.x + i as f32 * (cw + gap) - off, area.y, cw, area.h);
+                if card.right() < area.x - 4.0 || card.x > area.right() + 4.0 {
                     continue;
                 }
                 let is_conn = self.connected.as_deref() == Some(n.ssid.as_str());
@@ -687,24 +690,19 @@ impl Wifi {
                 if hover {
                     ui.hot = true;
                 }
-                let bg = if is_conn {
-                    Color::white(if hover { 0.26 } else { 0.2 })
-                } else {
-                    Color::white(if hover { 0.12 } else { 0.07 })
-                };
-                ui.p.fill_rounded(card, 26.0, bg);
-                let ic = Rect::centered(card.x + 31.0, card.cy(), 38.0, 38.0);
+                crate::alcove::net_card(ui, card, hover, is_conn);
+                let ic = Rect::centered(card.x + 38.0, card.y + 38.0, 44.0, 44.0);
+                crate::alcove::net_badge(ui, ic, is_conn, 100 + i);
                 crate::alcove::signal_bars(
                     ui,
                     Rect::centered(ic.cx(), ic.cy(), 18.0, 15.0),
                     n.bars,
-                    if is_conn { Color::white(1.0) } else { Color::white(0.7) },
+                    if is_conn { palette::INK } else { Color::white(0.85) },
                 );
-                let tx = card.x + 60.0;
-                let tw = (card.right() - tx - 40.0).max(0.0);
+                let tw = card.w - 28.0;
                 ui.p.text(
                     &n.ssid,
-                    Rect::new(tx, card.y + 8.0, tw, 20.0),
+                    Rect::new(card.x + 16.0, card.bottom() - 54.0, tw, 20.0),
                     &TextStyle::new(14.0, palette::TEXT).semibold(),
                 );
                 let (sub, subc) = if is_conn {
@@ -714,28 +712,28 @@ impl Wifi {
                 } else {
                     ("Open", palette::TEXT_FAINT)
                 };
-                ui.p.text(sub, Rect::new(tx, card.y + 28.0, tw, 18.0), &TextStyle::new(12.0, subc));
-                let busy_here = self.busy.as_deref() == Some(n.ssid.as_str());
-                if busy_here {
-                    ui.ring_spin(card.right() - 24.0, card.cy(), 20.0, 3.0, accent);
+                ui.p.text(sub, Rect::new(card.x + 16.0, card.bottom() - 34.0, tw, 18.0), &TextStyle::new(12.0, subc));
+                if self.busy.as_deref() == Some(n.ssid.as_str()) {
+                    ui.ring_spin(card.right() - 26.0, card.y + 38.0, 20.0, 3.0, accent);
                     ui.animate();
-                } else {
-                    if n.secured && !is_conn {
-                        ui.p.icon(
-                            Icon::Lock,
-                            Rect::centered(card.right() - 24.0, card.cy(), 13.0, 13.0),
-                            palette::TEXT_FAINT,
-                        );
-                    }
-                    if ui.clicked(card) && ui.hovered(area) {
-                        action = Some(if is_conn {
-                            Cmd::Disconnect
-                        } else {
-                            Cmd::Connect { ssid: n.ssid.clone(), password: None }
-                        });
-                    }
+                    continue;
+                }
+                if n.secured && !is_conn {
+                    ui.p.icon(
+                        Icon::Lock,
+                        Rect::centered(card.right() - 26.0, card.y + 38.0, 13.0, 13.0),
+                        palette::TEXT_FAINT,
+                    );
+                }
+                if ui.clicked(card) && ui.hovered(area) {
+                    action = Some(if is_conn {
+                        Cmd::Disconnect
+                    } else {
+                        Cmd::Connect { ssid: n.ssid.clone(), password: None }
+                    });
                 }
             }
+            crate::alcove::fade_cut_cards(ui);
             ui.p.pop_clip();
             match action {
                 Some(Cmd::Connect { ssid, password }) => {

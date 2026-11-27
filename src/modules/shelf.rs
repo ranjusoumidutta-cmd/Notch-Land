@@ -13,10 +13,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{CardSize, Cx, Module, ModuleId, Peek, SystemEvent};
+use crate::anim::lerp;
 use crate::bus::Bus;
 use crate::gfx::{Icon, ImageData, TextStyle};
 use crate::sys::{self, dragdrop};
-use crate::ui::{ButtonStyle, Ui};
+use crate::ui::{gkey, ButtonStyle, Ui};
 use crate::util::{app_dir, palette, Color, Rect};
 
 const ID: ModuleId = "shelf";
@@ -151,7 +152,9 @@ fn result_url(t: &serde_json::Value) -> Option<String> {
 fn multipart(boundary: &str, fields: &[(String, String)], name: &str, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 1024);
     for (k, v) in fields {
-        out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        out.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+        );
     }
     let name = name.replace('"', "'");
     out.extend_from_slice(
@@ -356,7 +359,14 @@ unsafe fn wic_convert(bytes: &[u8], out: &Path, fmt: &str) -> windows::core::Res
         h = nh;
     }
     let conv = wic.CreateFormatConverter()?;
-    conv.Initialize(&source, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    conv.Initialize(
+        &source,
+        &GUID_WICPixelFormat32bppBGRA,
+        WICBitmapDitherTypeNone,
+        None,
+        0.0,
+        WICBitmapPaletteTypeCustom,
+    )?;
     let mut px = vec![0u8; w as usize * h as usize * 4];
     conv.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
     let (data, stride) = if want == GUID_WICPixelFormat24bppBGR {
@@ -431,6 +441,8 @@ fn short(s: &str) -> String {
 pub struct Shelf {
     items: Vec<Item>,
     drop_hover: bool,
+    /// Counts the drags: each one starts with its Converter menu closed.
+    drag_n: usize,
     remember: bool,
     bus: Option<Bus>,
     /// Alcove: which kind of item shows (0 all, 1 images, 2 files, 3 folders).
@@ -450,6 +462,7 @@ impl Shelf {
         Self {
             items: Vec::new(),
             drop_hover: false,
+            drag_n: 0,
             remember: true,
             bus: None,
             filter: 0,
@@ -588,11 +601,17 @@ impl Module for Shelf {
                 match c.0 {
                     Ok((to, name)) => {
                         self.say(&format!("Copied to {to}"), false);
-                        cx.fx.peek(Peek::new(Icon::Check, palette::GREEN, format!("Copied to {to}"), name).key("copy").duration_ms(3500));
+                        cx.fx.peek(
+                            Peek::new(Icon::Check, Color::white(1.0), format!("Copied to {to}"), name)
+                                .key("copy")
+                                .duration_ms(3500),
+                        );
                     }
                     Err(e) => {
                         self.say(&e, true);
-                        cx.fx.peek(Peek::new(Icon::Close, palette::RED, "Couldn't copy", e).key("copy").duration_ms(4500));
+                        cx.fx.peek(
+                            Peek::new(Icon::Close, palette::RED, "Couldn't copy", e).key("copy").duration_ms(4500),
+                        );
                     }
                 }
                 cx.fx.redraw = true;
@@ -608,13 +627,18 @@ impl Module for Shelf {
                     self.add(&[path], true);
                     self.say("Saved to Downloads", false);
                     cx.fx.peek(
-                        Peek::new(Icon::Check, palette::GREEN, "Converted", name).key("convert").page(ID).duration_ms(4500),
+                        Peek::new(Icon::Check, Color::white(1.0), "Converted", name)
+                            .key("convert")
+                            .page(ID)
+                            .duration_ms(4500),
                     );
                     cx.fx.layout_changed = true;
                 }
                 Err(e) => {
                     self.say(&e, true);
-                    cx.fx.peek(Peek::new(Icon::Close, palette::RED, "Couldn't convert", e).key("convert").duration_ms(5000));
+                    cx.fx.peek(
+                        Peek::new(Icon::Close, palette::RED, "Couldn't convert", e).key("convert").duration_ms(5000),
+                    );
                 }
             }
             cx.fx.redraw = true;
@@ -627,6 +651,7 @@ impl Module for Shelf {
                 if *on && !self.drop_hover {
                     self.chips.clear();
                     self.tiles = [Rect::new(0.0, 0.0, 0.0, 0.0); 4];
+                    self.drag_n += 1;
                 }
                 self.drop_hover = *on;
                 cx.fx.redraw = true;
@@ -708,6 +733,10 @@ impl Module for Shelf {
 
     fn has_page(&self) -> bool {
         true
+    }
+
+    fn page_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     fn page_height(&self, w: f32) -> f32 {
@@ -978,7 +1007,6 @@ impl Shelf {
     }
 }
 
-
 impl Shelf {
     fn say(&mut self, msg: &str, bad: bool) {
         self.status = Some((msg.to_string(), Instant::now(), bad));
@@ -1070,25 +1098,26 @@ impl Shelf {
         });
     }
 
-    /// Files are being dragged over the notch: four drop tiles. Tray keeps them on the shelf, Downloads and
-    /// Desktop put a copy there, and the Converter (at the right) opens up into the formats it can turn them
-    /// into; the file is dropped on the one wanted.
+    /// Files are being dragged over the notch: four dashed drop tiles. Tray keeps them on the shelf, Downloads
+    /// and Desktop put a copy there. Over the Converter its tile grows into one menu across the whole row (the
+    /// other tiles fade away) with the formats it can make; the file is dropped on the one wanted, and moving off
+    /// the menu shrinks it back into its tile.
     fn draw_drop(&mut self, ui: &mut Ui, r: Rect) {
         self.chips.clear();
         let gap = 10.0;
         let tw = (r.w - 3.0 * gap) / 4.0;
         let h = r.h.min(116.0);
         let top = r.cy() - h * 0.5;
-        let mut tiles = [0usize, 1, 2, 3].map(|i| Rect::new(r.x + i as f32 * (tw + gap), top, tw, h));
+        let base = [0usize, 1, 2, 3].map(|i| Rect::new(r.x + i as f32 * (tw + gap), top, tw, h));
         let ptr = pointer();
-        // the open Converter keeps the pointer: it widens over the tiles beside it
-        let conv_hot = ptr.is_some_and(|(x, y)| self.tiles[3].contains(x, y));
-        if conv_hot {
-            let ew = (tw * 2.7 + gap * 1.7).min(r.w);
-            tiles[3] = Rect::new(r.right() - ew, top, ew, h);
-        }
+        // the menu stays open while the pointer is on it (the rect it was drawn with last time)
+        let open = ptr.is_some_and(|(x, y)| self.tiles[3].contains(x, y));
+        let k = ui.glide(gkey("shelf-conv", self.drag_n), if open { 1.0 } else { 0.0 });
+        let e = k * k * (3.0 - 2.0 * k);
+        let panel = Rect::new(lerp(base[3].x, r.x, e), top, lerp(base[3].w, r.w, e), h);
+        let mut tiles = base;
+        tiles[3] = panel;
         self.tiles = tiles;
-        let hot = [0usize, 1, 2, 3].map(|i| ptr.is_some_and(|(x, y)| tiles[i].contains(x, y)) && (i == 3 || !conv_hot));
         let files = DRAG_FILES.lock().map(|g| g.clone()).unwrap_or_default();
         let first = files.first().cloned().unwrap_or_default();
         let have = ext_of(&first);
@@ -1098,43 +1127,20 @@ impl Shelf {
             .copied()
             .filter(|f| !same_format(f, &have) && (self.has_key || can_local(&first, f)))
             .collect();
-        let names = ["Tray", "Downloads", "Desktop", "Converter"];
-        let icons = [Icon::Package, Icon::Download, Icon::Folder, Icon::Refresh];
-        for i in 0..4 {
-            let tint = if i == 3 { palette::GREEN } else { Color::white(1.0) };
-            let tile = tiles[i];
-            let on = hot[i];
-            ui.p.fill_rounded(tile, 22.0, Color::white(if on { 0.17 } else { 0.07 }));
-            ui.p.stroke_rounded(tile.inset(0.5), 21.5, 1.0, if on { tint.with_a(0.75) } else { Color::white(0.10) });
-            if i == 3 && on {
-                if fmts.is_empty() {
-                    ui.p.text(
-                        "Tap Set up converter on the Shelf page first",
-                        Rect::new(tile.x + 12.0, tile.y, tile.w - 24.0, tile.h),
-                        &TextStyle::new(12.5, Color::white(0.8)).medium().center().wrap(),
-                    );
-                } else {
-                    let inner = tile.inset_xy(12.0, 10.0);
-                    let (cw, g) = (56.0_f32, 6.0_f32);
-                    let cols = (((inner.w + g) / (cw + g)).floor() as usize).clamp(1, fmts.len());
-                    let rows = fmts.len().div_ceil(cols);
-                    let ch = ((inner.h - (rows - 1) as f32 * g) / rows as f32).clamp(18.0, 30.0);
-                    let gw = cols as f32 * (cw + g) - g;
-                    let gh = rows as f32 * (ch + g) - g;
-                    let (x0, y0) = (inner.cx() - gw * 0.5, inner.cy() - gh * 0.5);
-                    for (j, f) in fmts.iter().enumerate() {
-                        let cr = Rect::new(x0 + (j % cols) as f32 * (cw + g), y0 + (j / cols) as f32 * (ch + g), cw, ch);
-                        self.chips.push((cr, *f));
-                        let over = ptr.is_some_and(|(x, y)| cr.contains(x, y));
-                        let fill = if over { palette::GREEN.with_a(0.9) } else { Color::white(0.09) };
-                        ui.p.fill_rounded(cr, ch * 0.5, fill);
-                        let txt = if over { Color::black(1.0) } else { Color::white(0.88) };
-                        ui.p.text(&f.to_ascii_uppercase(), cr, &TextStyle::new(12.0, txt).semibold().center());
-                    }
-                }
-            } else {
+        let a0 = ui.p.alpha;
+        // Tray, Downloads and Desktop fade out as the menu grows over them
+        let others = (1.0 - e * 1.4).clamp(0.0, 1.0);
+        if others > 0.01 {
+            let names = ["Tray", "Downloads", "Desktop"];
+            let icons = [Icon::Package, Icon::Download, Icon::Folder];
+            for i in 0..3 {
+                let tile = base[i];
+                let on = !open && ptr.is_some_and(|(x, y)| tile.contains(x, y));
+                ui.p.alpha = a0 * others;
+                ui.p.fill_rounded(tile, 22.0, Color::white(if on { 0.11 } else { 0.04 }));
+                ui.p.dashed_rounded(tile.inset(1.5), 20.5, 1.8, Color::white(if on { 0.95 } else { 0.55 }));
                 let ic = Rect::new(tile.cx() - 15.0, tile.cy() - 28.0, 30.0, 30.0);
-                ui.p.icon(icons[i], ic, tint.with_a(if on { 1.0 } else { 0.9 }));
+                ui.p.icon(icons[i], ic, Color::white(if on { 1.0 } else { 0.9 }));
                 ui.p.text(
                     names[i],
                     Rect::new(tile.x, tile.cy() + 10.0, tile.w, 22.0),
@@ -1142,6 +1148,60 @@ impl Shelf {
                 );
             }
         }
+        // the Converter: a tile that opens into the menu
+        ui.p.alpha = a0;
+        ui.p.fill_rounded(panel, 22.0, Color::white(if open { 0.11 } else { 0.04 + 0.07 * e }));
+        ui.p.dashed_rounded(panel.inset(1.5), 20.5, 1.8, Color::white(if open { 0.95 } else { 0.55 }));
+        let label = (1.0 - e * 2.2).clamp(0.0, 1.0);
+        if label > 0.01 {
+            ui.p.alpha = a0 * label;
+            let ic = Rect::new(panel.cx() - 15.0, panel.cy() - 28.0, 30.0, 30.0);
+            ui.p.icon(Icon::Refresh, ic, Color::white(if open { 1.0 } else { 0.9 }));
+            ui.p.text(
+                "Converter",
+                Rect::new(panel.x, panel.cy() + 10.0, panel.w, 22.0),
+                &TextStyle::new(13.0, Color::white(if open { 1.0 } else { 0.88 })).medium().center(),
+            );
+        }
+        let menu = ((e - 0.55) / 0.45).clamp(0.0, 1.0);
+        if menu > 0.01 {
+            ui.p.alpha = a0 * menu;
+            if fmts.is_empty() {
+                ui.p.text(
+                    "Tap Set up converter on the Shelf page first",
+                    Rect::new(panel.x + 16.0, panel.y, panel.w - 32.0, panel.h),
+                    &TextStyle::new(12.5, Color::white(0.8)).medium().center().wrap(),
+                );
+            } else {
+                let inner = panel.inset_xy(16.0, 10.0);
+                ui.p.text(
+                    "Convert to",
+                    Rect::new(inner.x, inner.y, inner.w, 16.0),
+                    &TextStyle::new(11.5, Color::white(0.6)).medium().center(),
+                );
+                let area = Rect::new(inner.x, inner.y + 22.0, inner.w, inner.h - 22.0);
+                let (cw, g) = (64.0_f32, 8.0_f32);
+                let max_cols = (((area.w + g) / (cw + g)).floor() as usize).clamp(1, fmts.len());
+                let rows = fmts.len().div_ceil(max_cols);
+                let cols = fmts.len().div_ceil(rows);
+                let ch = ((area.h - (rows - 1) as f32 * g) / rows as f32).clamp(18.0, 30.0);
+                let gw = cols as f32 * (cw + g) - g;
+                let gh = rows as f32 * (ch + g) - g;
+                let (x0, y0) = (area.cx() - gw * 0.5, area.cy() - gh * 0.5);
+                for (j, f) in fmts.iter().enumerate() {
+                    let cr = Rect::new(x0 + (j % cols) as f32 * (cw + g), y0 + (j / cols) as f32 * (ch + g), cw, ch);
+                    // the formats can be dropped on once the menu has finished opening
+                    if e > 0.9 {
+                        self.chips.push((cr, *f));
+                    }
+                    let over = e > 0.9 && ptr.is_some_and(|(x, y)| cr.contains(x, y));
+                    ui.p.fill_rounded(cr, ch * 0.5, if over { Color::white(0.95) } else { Color::white(0.10) });
+                    let txt = if over { Color::black(1.0) } else { Color::white(0.9) };
+                    ui.p.text(&f.to_ascii_uppercase(), cr, &TextStyle::new(12.0, txt).semibold().center());
+                }
+            }
+        }
+        ui.p.alpha = a0;
     }
 }
 

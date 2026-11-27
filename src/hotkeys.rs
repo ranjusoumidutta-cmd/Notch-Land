@@ -35,6 +35,12 @@ pub enum Action {
     WindowClose,
     /// The radial menu of apps around the pointer.
     Radial,
+    /// Mission Control: every open window in a grid (Win+Tab).
+    Mission,
+    /// Pick an area of the screen and ask Siri about it (Win+S).
+    Snip,
+    /// The microphone Siri (Win+G).
+    LauncherVoice,
     /// One of the user's combos (its place in `[combos] items`).
     Combo(usize),
 }
@@ -170,6 +176,10 @@ const RADIAL_ID: i32 = COMBO_BASE + 84;
 const RUN_ID: i32 = COMBO_BASE + 85;
 const SWITCH_ID: i32 = COMBO_BASE + 86;
 const SWITCH_BACK_ID: i32 = COMBO_BASE + 87;
+const MISSION_ID: i32 = COMBO_BASE + 88;
+const SNIP_ID: i32 = COMBO_BASE + 89;
+const VISUAL_ID: i32 = COMBO_BASE + 91;
+const VOICE_ID: i32 = COMBO_BASE + 90;
 
 /// Is this a key combination a combo may use? It needs Ctrl, Alt, Shift or Win (or be an F key), so a
 /// combo can't take over a plain letter.
@@ -219,6 +229,12 @@ pub fn register_combos(hwnd: HWND, items: &[String], own: [&str; 7]) -> (Vec<Reg
         match check_combo(keys) {
             Ok(()) => {
                 if let Some((mods, vk)) = parse(keys) {
+                    // Win+G is the listening Siri (the orb): set as the launcher's Siri key it opens listening
+                    let action = if id == AI_ID && (mods.0 & 0xF) == MOD_WIN.0 && vk == 0x47 {
+                        Action::LauncherVoice
+                    } else {
+                        action
+                    };
                     table.push((mods.0 & 0xF, vk, id));
                     ok.push(Registered { id, action });
                     if id == SWITCH_ID {
@@ -230,6 +246,26 @@ pub fn register_combos(hwnd: HWND, items: &[String], own: [&str; 7]) -> (Vec<Reg
             }
             Err(e) => errors.push(format!("{keys}: {e}")),
         }
+    }
+    // Win+Tab opens Mission Control (unless one of the keys above already uses it)
+    if !table.iter().any(|t| t.0 == MOD_WIN.0 && t.1 == 0x09) {
+        table.push((MOD_WIN.0 & 0xF, 0x09u32, MISSION_ID));
+        ok.push(Registered { id: MISSION_ID, action: Action::Mission });
+    }
+    // Win+S: the crosshair for Siri (unless one of the keys above already uses it)
+    if !table.iter().any(|t| t.0 == MOD_WIN.0 && t.1 == 0x53) {
+        table.push((MOD_WIN.0 & 0xF, 0x53u32, SNIP_ID));
+        ok.push(Registered { id: SNIP_ID, action: Action::Snip });
+    }
+    // Win+Shift+Space: the same (the keys macOS 27 uses), unless one of the keys above already uses them
+    if !table.iter().any(|t| t.0 == (MOD_WIN.0 | MOD_SHIFT.0) && t.1 == 0x20) {
+        table.push(((MOD_WIN.0 | MOD_SHIFT.0) & 0xF, 0x20u32, VISUAL_ID));
+        ok.push(Registered { id: VISUAL_ID, action: Action::Snip });
+    }
+    // Win+G: Siri listens (unless one of the keys above already uses it); the hook keeps Windows' Game Bar from seeing it
+    if !table.iter().any(|t| t.0 == MOD_WIN.0 && t.1 == 0x47) {
+        table.push((MOD_WIN.0 & 0xF, 0x47u32, VOICE_ID));
+        ok.push(Registered { id: VOICE_ID, action: Action::LauncherVoice });
     }
     for (i, item) in items.iter().take(MAX_COMBOS).enumerate() {
         let keys = split_item(item).0;

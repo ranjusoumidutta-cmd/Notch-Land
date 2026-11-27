@@ -76,7 +76,9 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let has_files = data.as_ref().is_some_and(|d| unsafe { d.QueryGetData(&file_format()) } == S_OK);
-        let ok = has_files && !DRAGGING_OUT.load(Ordering::Relaxed) && (self.handler)(DropEvent::Enter(data.as_ref().map(|d| unsafe { dropped_files(d) }).unwrap_or_default()));
+        let ok = has_files
+            && !DRAGGING_OUT.load(Ordering::Relaxed)
+            && (self.handler)(DropEvent::Enter(data.as_ref().map(|d| unsafe { dropped_files(d) }).unwrap_or_default()));
         self.accepting.set(ok);
         unsafe { *effect = if ok { pick(*effect) } else { DROPEFFECT_NONE } };
         Ok(())
@@ -195,6 +197,12 @@ pub fn drag_out(hwnd: HWND, files: &[String]) -> Option<DROPEFFECT> {
 /// Shell thumbnail (or icon) for a file or folder. COM must be initialised
 /// on the calling thread.
 pub fn thumbnail(path: &str, size: i32) -> Option<ImageData> {
+    // a folder (not a drive) is always the blue folder
+    if path.len() > 3 && std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        if let Some(f) = crate::gfx::image::folder_icon() {
+            return Some(f.clone());
+        }
+    }
     unsafe {
         let w = wide(path);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;

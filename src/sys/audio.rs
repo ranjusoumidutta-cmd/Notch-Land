@@ -131,6 +131,33 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
     w
 }
 
+/// Mute or unmute and/or set the volume of the default speakers (`mic` false) or microphone (`mic` true).
+/// Says in a short phrase what it did. Safe to call from any thread.
+pub fn endpoint_set(mic: bool, mute: Option<bool>, volume: Option<f32>) -> Result<String, String> {
+    use windows::Win32::Media::Audio::eRender;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let name = if mic { "microphone" } else { "speakers" };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("audio: {e}"))?;
+        let flow = if mic { eCapture } else { eRender };
+        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).map_err(|_| format!("No {name} found"))?;
+        let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).map_err(|e| format!("audio: {e}"))?;
+        let mut said: Vec<String> = Vec::new();
+        if let Some(v) = volume {
+            let v = v.clamp(0.0, 1.0);
+            vol.SetMasterVolumeLevelScalar(v, std::ptr::null()).map_err(|e| e.to_string())?;
+            said.push(format!("{name} volume set to {:.0}%", v * 100.0));
+        }
+        if let Some(m) = mute {
+            vol.SetMute(m, std::ptr::null()).map_err(|e| e.to_string())?;
+            said.push(format!("{name} {}", if m { "muted" } else { "unmuted" }));
+        }
+        Ok(said.join(", "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

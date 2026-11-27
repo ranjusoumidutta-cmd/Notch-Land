@@ -3,7 +3,7 @@
 //! slider and a selectable chip. Everything is immediate mode, like `Ui`.
 
 use super::Key;
-use crate::gfx::TextStyle;
+use crate::gfx::{Painter, TextStyle};
 use crate::sys::clip;
 use crate::ui::{rect_key, Ui};
 use crate::util::{palette, Color, Rect, SendHwnd};
@@ -208,28 +208,239 @@ impl TextField {
 // Switch, segmented control, slider, chip
 // ---------------------------------------------------------------------------
 
-/// iOS-style switch centered in `r`: green when on, white knob. Returns true when `r` was clicked.
+/// The macOS 27 switch centered in `r`: a blue track when on and a white capsule knob (Alcove: black and white).
+/// Returns true when `r` was clicked. The knob moves like Apple's Liquid Glass: it lifts into a glass lens while
+/// it is held or moving, springs across (a touch past and back) and settles back into the white capsule.
 pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
-    let track = Rect::centered(r.cx(), r.cy(), 42.0, 24.0);
+    let track = Rect::centered(r.cx(), r.cy(), 44.0, 24.0);
     if ui.hovered(r) {
         ui.hot = true;
     }
-    // the knob slides and the colour fades instead of snapping
-    let t = ui.glide(rect_key(r, "switch"), if on { 1.0 } else { 0.0 });
     // Alcove keeps to black and white: a white track with a dark knob when on
     let al = crate::ui::look_alcove();
-    let on_col = if al { Color::white(0.92) } else { palette::GREEN };
+    let key = rect_key(r, "switch");
+    let target = if on { 1.0 } else { 0.0 };
+    let pos = if al { ui.glide(key, target) } else { ui.spring(key, target, 0.42, 0.68) };
+    let t = pos.clamp(0.0, 1.0);
+    // the same blue as the top bar's switches
+    let on_col = if al { Color::white(0.92) } else { GLASS_BLUE };
     ui.p.fill_rounded(track, 12.0, Color::white(0.15).lerp(on_col, t));
     ui.glow(track, 12.0);
     if t < 0.98 {
         ui.p.stroke_rounded(track.inset(0.5), 12.0, 1.0, Color::white(0.08 * (1.0 - t)));
     }
-    let kx = (track.x + 12.0) + (track.w - 24.0) * t;
-    ui.p.fill_circle(kx, track.cy() + 0.6, 9.0, Color::black(0.18));
-    let knob = if al { Color::white(1.0).lerp(palette::INK, t) } else { Color::white(1.0) };
-    ui.p.fill_circle(kx, track.cy(), 9.0, knob);
+    if al {
+        let kx = (track.x + 12.0) + (track.w - 24.0) * t;
+        ui.p.fill_circle(kx, track.cy() + 0.6, 9.0, Color::black(0.18));
+        ui.p.fill_circle(kx, track.cy(), 9.0, Color::white(1.0).lerp(palette::INK, t));
+    } else {
+        let lift_to = if ui.pressed(r) || (pos - target).abs() > 0.04 { 1.0 } else { 0.0 };
+        let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
+        // the track as it looks under the glass (its colour over the dark panel)
+        let under = Color::rgba(0.17, 0.17, 0.18, 1.0).lerp(on_col, t);
+        glass_knob(ui.p, track, pos, lift, under, (26.0, 19.0), 2.5, PANEL_BEHIND);
+    }
     ui.clicked(r)
 }
+
+/// Apple's Liquid Glass switch knob. At rest a solid white capsule; while `lift` (0 - 1) is up it grows and turns
+/// into real glass: what lies under it (the track `tr`, its colour as it looks `under`) is seen through it like
+/// through a lens. `pos` (0 off - 1 on; a little past either end while it springs) places it on the track; `base`
+/// is its size at rest and `pad` its gap from the track's ends; `behind` is roughly what the panel behind the
+/// switch looks like (the glass covers what is under it and shows it bent, so it needs to know).
+#[allow(clippy::too_many_arguments)]
+pub fn glass_knob(
+    p: &mut Painter<'_>,
+    tr: Rect,
+    pos: f32,
+    lift: f32,
+    under: Color,
+    base: (f32, f32),
+    pad: f32,
+    behind: Color,
+) {
+    let x0 = tr.x + pad + base.0 * 0.5;
+    let x1 = tr.right() - pad - base.0 * 0.5;
+    let sc = p.scale.max(0.5);
+    let trr = tr.h * 0.5;
+    let scene = |x: f32, y: f32| -> [f32; 4] {
+        let c = (0.5 - rr_sdf(x, y, tr, trr) * sc).clamp(0.0, 1.0);
+        [under.r * c, under.g * c, under.b * c, c]
+    };
+    knob_at(p, x0 + (x1 - x0) * pos, tr.cy(), base, lift, &SWITCH_GLASS, behind, under, &scene);
+}
+
+/// Apple's Liquid Glass slider: a thin track, filled with `fill` up to `frac` (0 - 1) and `empty` after it, and a
+/// white capsule knob at the end of the fill that lifts into real glass while it is held (`lift` 0 - 1): the track
+/// and its fill are seen through it, magnified and bent at its rim. `base` is the knob's size at rest; `behind` is
+/// roughly what the panel behind the slider looks like.
+#[allow(clippy::too_many_arguments)]
+pub fn glass_slider(
+    p: &mut Painter<'_>,
+    track: Rect,
+    frac: f32,
+    lift: f32,
+    fill: Color,
+    empty: Color,
+    base: (f32, f32),
+    behind: Color,
+) {
+    let f = frac.clamp(0.0, 1.0);
+    let th = track.h;
+    let rr = th * 0.5;
+    let filled = Rect::new(track.x, track.y, (track.w * f).max(th.min(track.w)), th);
+    p.fill_rounded(track, rr, empty);
+    p.fill_rounded(filled, rr, fill);
+    let sc = p.scale.max(0.5);
+    let scene = |x: f32, y: f32| -> [f32; 4] {
+        let ce = (0.5 - rr_sdf(x, y, track, rr) * sc).clamp(0.0, 1.0) * empty.a;
+        let cf = (0.5 - rr_sdf(x, y, filled, rr) * sc).clamp(0.0, 1.0) * fill.a;
+        let k = 1.0 - cf;
+        [fill.r * cf + empty.r * ce * k, fill.g * cf + empty.g * ce * k, fill.b * cf + empty.b * ce * k, cf + ce * k]
+    };
+    knob_at(p, track.x + track.w * f, track.cy(), base, lift, &SLIDER_GLASS, behind, fill, &scene);
+}
+
+/// Signed distance from a point to a rounded rectangle (below 0 inside), in the same units.
+fn rr_sdf(x: f32, y: f32, r: Rect, rr: f32) -> f32 {
+    let qx = (x - r.cx()).abs() - r.w * 0.5 + rr;
+    let qy = (y - r.cy()).abs() - r.h * 0.5 + rr;
+    let (ax, ay) = (qx.max(0.0), qy.max(0.0));
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - rr
+}
+
+/// How a knob turns into glass: how much it grows (its height, and extra width in heights), how much smaller (above
+/// 1) or bigger (below 1) what is under it looks through the middle, and how thick the rim that reflects the track
+/// is along the straight sides (in heights; it thickens toward the rounded ends).
+struct GlassLook {
+    grow: f32,
+    widen: f32,
+    mag_y: f32,
+    rim: f32,
+}
+
+/// The switches' knob: a round-ish knob that becomes a wide, clear lens; the track shows a little smaller inside.
+const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.5, widen: 0.6, mag_y: 1.6, rim: 0.075 };
+/// The sliders' knob: it only swells a little; the line runs straight through its clear middle.
+const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.16, widen: 0.22, mag_y: 1.0, rim: 0.075 };
+
+/// A knob centred at (`cx`, `cy`), `base` big at rest: a white capsule that grows (more so across) and turns into
+/// glass as `lift` goes up, over what `scene` says lies under it (premultiplied colour at a point) on `behind`,
+/// with a soft glow of `glow` (the track's colour) round it while it is lifted.
+#[allow(clippy::too_many_arguments)]
+fn knob_at(
+    p: &mut Painter<'_>,
+    cx: f32,
+    cy: f32,
+    base: (f32, f32),
+    lift: f32,
+    look: &GlassLook,
+    behind: Color,
+    glow: Color,
+    scene: &dyn Fn(f32, f32) -> [f32; 4],
+) {
+    let l = lift.clamp(0.0, 1.0);
+    let e = l * l * (3.0 - 2.0 * l);
+    let (w, h) = (base.0 * (1.0 + look.grow * e) + base.1 * look.widen * e, base.1 * (1.0 + look.grow * e));
+    let k = Rect::centered(cx, cy, w, h);
+    let rad = h * 0.5;
+    // a hairline shadow at rest; a soft one below it as it lifts
+    if e < 0.99 {
+        p.fill_rounded(k.inset(-0.6), rad + 0.6, Color::black(0.10 * (1.0 - e)));
+    }
+    if e > 0.01 {
+        // the track's colour glows softly round the lifted glass (faint rings, wider and fainter outward)
+        for i in 1..=5 {
+            let s = 3.0 * i as f32;
+            p.fill_rounded(k.inset(-s), rad + s, glow.with_a(0.03 * e * glow.a));
+        }
+        lens(p, k, rad, e, look, behind, scene);
+    }
+    // the white knob melts into the glass as it lifts, and comes back as it settles
+    if e < 0.99 {
+        p.fill_rounded(k, rad, Color::white(0.99 * (1.0 - e)));
+    }
+}
+
+/// The lifted knob as Apple's Liquid Glass, worked out per pixel. It is clear: what lies under it (`scene`, over the
+/// panel `behind`) shows straight through its middle. Its rounded rim reflects the middle line up into itself: a
+/// thin strip along the top and bottom edges shows the track's colour, and toward the rounded ends the strip
+/// widens into a curved fill where the line comes in. The colours split where the strip ends (a cyan inner edge),
+/// and a thin bright rim catches the light. A knob's worth of pixels, only while it is up.
+fn lens(
+    p: &mut Painter<'_>,
+    k: Rect,
+    rad: f32,
+    e: f32,
+    look: &GlassLook,
+    behind: Color,
+    scene: &dyn Fn(f32, f32) -> [f32; 4],
+) {
+    // where the strip ends, red reaches the middle line a little sooner and blue a little later: a cyan edge
+    const SPREAD: [f32; 3] = [0.86, 1.0, 1.18];
+    const CYAN: [f32; 3] = [0.55, 0.95, 1.0];
+    let sc = p.scale.max(0.5);
+    let (pw, ph) = (((k.w * sc).ceil() as usize + 2).min(400), ((k.h * sc).ceil() as usize + 2).min(400));
+    let (ox, oy) = (k.x - 1.0 / sc, k.y - 1.0 / sc);
+    let (cx, cy) = (k.cx(), k.cy());
+    // the straight part of the capsule (each side of the middle), and the panel behind (premultiplied)
+    let straight = (k.w * 0.5 - k.h * 0.5).max(0.0);
+    let bk = [behind.r * behind.a, behind.g * behind.a, behind.b * behind.a, behind.a];
+    // clear glass over a bright panel gets a 35% dark layer (Apple's), so the knob still reads
+    let lum = 0.2126 * behind.r + 0.7152 * behind.g + 0.0722 * behind.b;
+    let dim = 0.35 * ((lum - 0.55) / 0.25).clamp(0.0, 1.0);
+    let mut px = vec![0u32; pw * ph];
+    for j in 0..ph {
+        let y = oy + (j as f32 + 0.5) / sc;
+        for i in 0..pw {
+            let x = ox + (i as f32 + 0.5) / sc;
+            let d = rr_sdf(x, y, k, rad);
+            let cover = (0.5 - d * sc).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            // how near the rounded ends (0 along the straight middle, 1 at the tip): the rim thickens there
+            let capf = (((x - cx).abs() - straight) / (k.h * 0.5)).clamp(0.0, 1.0);
+            let band = k.h * (look.rim + 0.30 * capf * capf.sqrt());
+            // 0 at the rim (it looks all the way in to the middle line), 1 past the rim (it looks straight through)
+            let keep = ((-d).max(0.0) / band).clamp(0.0, 1.0).powf(1.3);
+            let mut rgb = [0f32; 3];
+            let mut seen = [0f32; 3];
+            for c in 0..3 {
+                let q = scene(x, cy + (y - cy) * look.mag_y * (keep * SPREAD[c]).min(1.0));
+                rgb[c] = q[c] + bk[c] * (1.0 - q[3]);
+                seen[c] = q[3];
+            }
+            let mut alpha = seen[1] + bk[3] * (1.0 - seen[1]);
+            let fringe = ((seen[0] - seen[2]).max(0.0) * 0.9).min(1.0);
+            for (v, cy_) in rgb.iter_mut().zip(CYAN) {
+                *v = *v * (1.0 - fringe) + cy_ * fringe;
+            }
+            alpha = alpha * (1.0 - fringe) + fringe;
+            if dim > 0.0 {
+                for v in rgb.iter_mut() {
+                    *v *= 1.0 - dim;
+                }
+                alpha = alpha * (1.0 - dim) + dim;
+            }
+            // the thin bright rim
+            let lit = (1.0 - (d.abs() * sc) / 1.3).clamp(0.0, 1.0) * 0.45;
+            for v in rgb.iter_mut() {
+                *v = *v * (1.0 - lit) + lit;
+            }
+            alpha = alpha * (1.0 - lit) + lit;
+            let to8 = |v: f32| (v * cover * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+            px[j * pw + i] = (to8(alpha) << 24) | (to8(rgb[0]) << 16) | (to8(rgb[1]) << 8) | to8(rgb[2]);
+        }
+    }
+    p.draw_pixels(Rect::new(ox, oy, pw as f32 / sc, ph as f32 / sc), pw, ph, &px, e);
+    p.stroke_rounded(k.inset(-0.4), rad + 0.4, 0.8, Color::black(0.10 * e));
+}
+
+/// The blue of the switches and sliders when on / filled.
+pub const GLASS_BLUE: Color = Color::rgba(0.0, 0.43, 1.0, 1.0);
+/// Roughly what the notch's and the settings' dark panels look like behind a switch or a slider.
+pub const PANEL_BEHIND: Color = Color::rgba(0.07, 0.07, 0.08, 1.0);
 
 /// Row of mutually exclusive options. Returns the index that was clicked.
 pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>, _accent: Color) -> Option<usize> {
@@ -262,25 +473,31 @@ pub fn segmented(ui: &mut Ui, r: Rect, labels: &[&str], selected: Option<usize>,
     hit
 }
 
-/// Horizontal slider: a row of ticks that fill up (no thumb). While the
-/// button is held the fill follows the mouse; the new value (0..1) is returned
-/// once, when the button is released, so callers can write it to the config
-/// without spamming the file.
+/// Apple's Liquid Glass slider across `r`: a thin track filled in blue up to the value and a white capsule knob
+/// that lifts into a glass lens while it is dragged. While the button is held the knob follows the mouse; the new
+/// value (0..1) is returned once, when the button is released, so callers can write it to the config without
+/// spamming the file.
 pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
+    let track = Rect::new(r.x + 14.0, r.cy() - 3.0, (r.w - 28.0).max(8.0), 6.0);
+    let at = |mx: f32| ((mx - track.x) / track.w).clamp(0.0, 1.0);
     let mut shown = frac.clamp(0.0, 1.0);
-    if ui.pressed(r) {
+    let held = ui.pressed(r);
+    if held {
         if let Some((mx, _)) = ui.input.mouse {
-            shown = ((mx - r.x) / r.w).clamp(0.0, 1.0);
+            shown = at(mx);
         }
         ui.animate();
     }
-    let hover = ui.hovered(r);
-    if hover {
+    if ui.hovered(r) {
         ui.hot = true;
     }
-    let h = if hover { 18.0 } else { 16.0 };
-    ui.ticks(Rect::new(r.x, r.cy() - h * 0.5, r.w, h), shown, Color::white(if hover { 1.0 } else { 0.92 }));
-    ui.clicked_at(r)
+    let lift = ui.spring(rect_key(r, "slider-lift"), if held { 1.0 } else { 0.0 }, 0.22, 1.0);
+    glass_slider(ui.p, track, shown, lift, GLASS_BLUE, Color::white(0.15), (26.0, 18.0), PANEL_BEHIND);
+    if ui.clicked(r) {
+        ui.input.click.map(|(_, (ux, _))| at(ux))
+    } else {
+        None
+    }
 }
 
 /// Selectable chip: filled with the accent when `on`, with an optional

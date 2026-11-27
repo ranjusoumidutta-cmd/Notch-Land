@@ -18,8 +18,9 @@ use crate::updater;
 use crate::util::{app_dir, palette, Color, Rect, SendHwnd};
 
 const ID: ModuleId = "settings";
-const TABS: [&str; 12] = [
+const TABS: [&str; 13] = [
     "General", "Look", "Home", "Modules", "Weather", "Gemini", "Notch", "Tabs", "Dock", "Glass", "Combos", "Radial",
+    "Widgets",
 ];
 const ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 4.0;
@@ -103,6 +104,8 @@ enum Focus {
     Name,
     Key,
     Model,
+    GKey,
+    GModel,
     ComboTarget,
     ComboFind,
 }
@@ -125,6 +128,8 @@ pub struct Settings {
     name: TextField,
     key: TextField,
     model: TextField,
+    gkey: TextField,
+    gmodel: TextField,
     /// The keys recorded for a new combo ("Win+B"), or nothing yet.
     combo_keys: String,
     combo_target: TextField,
@@ -136,6 +141,7 @@ pub struct Settings {
     picker: bool,
     /// The slice of the radial menu the apps menu is choosing for.
     radial_slot: Option<usize>,
+    wdrag: bool,
     pick_scroll: f32,
     apps: std::sync::Arc<std::sync::Mutex<Option<Vec<(String, String)>>>>,
     app_list: Vec<(String, String)>,
@@ -147,6 +153,7 @@ pub struct Settings {
     /// How far the current tab is scrolled (a whole number of rows) when it is taller than the page.
     scroll: f32,
     has_key: bool,
+    has_gkey: bool,
     status: Option<(String, Instant, bool)>,
     hwnd: SendHwnd,
 }
@@ -161,6 +168,8 @@ impl Settings {
             name: TextField::new(24),
             key: TextField::new(200).masked(),
             model: TextField::new(80),
+            gkey: TextField::new(200).masked(),
+            gmodel: TextField::new(80),
             combo_keys: String::new(),
             combo_target: TextField::new(260),
             combo_find: TextField::new(60),
@@ -168,6 +177,7 @@ impl Settings {
             combo_path: String::new(),
             picker: false,
             radial_slot: None,
+            wdrag: false,
             pick_scroll: 0.0,
             apps: std::sync::Arc::new(std::sync::Mutex::new(None)),
             app_list: Vec::new(),
@@ -177,6 +187,7 @@ impl Settings {
             focus: Focus::None,
             scroll: 0.0,
             has_key: false,
+            has_gkey: false,
             status: None,
             hwnd: SendHwnd(0),
         }
@@ -195,6 +206,22 @@ impl Settings {
         }
         if self.focus != Focus::Model {
             self.model.set(&self.cfg.gemini.model);
+        }
+        if self.focus != Focus::GModel {
+            self.gmodel.set(&self.cfg.gemini.groq_model);
+        }
+    }
+
+    fn save_gkey(&mut self) {
+        let key: String = self.gkey.text().chars().filter(|c| !c.is_whitespace()).collect();
+        if key.len() < 20 || !key.starts_with("gsk_") {
+            self.say("That doesn't look like a Groq API key (gsk_\u{2026})", false);
+        } else if dotenv::set_saved(crate::sys::stt::KEY_VAR, &key) {
+            self.gkey.clear();
+            self.has_gkey = true;
+            self.say("Groq key saved", true);
+        } else {
+            self.say("Couldn't save the key", false);
         }
     }
 
@@ -285,17 +312,18 @@ fn tab_order(saved: &[String]) -> Vec<String> {
 fn tab_rows(tab: usize) -> f32 {
     match tab {
         0 => 14.0,
-        1 => 22.0,
+        1 => 42.0,
         2 => 5.6,
         3 => 5.5,
         4 => 4.0,
-        5 => 4.0,
+        5 => 8.0,
         6 => 5.6,
         7 => 5.9,
-        8 => 24.0,
+        8 => 42.0,
         9 => 33.0,
         10 => 14.0,
         11 => 22.0,
+        12 => 12.0,
         _ => 25.0,
     }
 }
@@ -362,6 +390,7 @@ impl Module for Settings {
         self.hwnd = cx.hwnd;
         self.cfg = cx.cfg.clone();
         self.has_key = dotenv::get_saved_first(gemini::KEY_VAR).is_some();
+        self.has_gkey = dotenv::get_saved_first(crate::sys::stt::KEY_VAR).is_some();
         self.sync_fields();
     }
 
@@ -389,7 +418,9 @@ impl Module for Settings {
         let Ok(m) = msg.downcast::<updater::Msg>() else { return };
         self.update = match *m {
             updater::Msg::UpToDate => Update::UpToDate,
-            updater::Msg::Available { tag, installer, page, notes } => Update::Available { tag, installer, page, notes },
+            updater::Msg::Available { tag, installer, page, notes } => {
+                Update::Available { tag, installer, page, notes }
+            }
             updater::Msg::Installing => Update::Installing,
             updater::Msg::Failed(why) => Update::Failed(why),
         };
@@ -414,6 +445,8 @@ impl Module for Settings {
             Focus::Name => self.name.key(key, self.hwnd),
             Focus::Key => self.key.key(key, self.hwnd),
             Focus::Model => self.model.key(key, self.hwnd),
+            Focus::GKey => self.gkey.key(key, self.hwnd),
+            Focus::GModel => self.gmodel.key(key, self.hwnd),
             Focus::ComboFind => self.combo_find.key(key, self.hwnd),
             Focus::ComboTarget => self.combo_target.key(key, self.hwnd),
             Focus::None => false,
@@ -445,6 +478,14 @@ impl Module for Settings {
                     if !v.is_empty() {
                         cx.fx.save_config.push(("gemini".into(), "model".into(), toml_str(&v)));
                         self.say("Model saved", true);
+                    }
+                }
+                Focus::GKey => self.save_gkey(),
+                Focus::GModel => {
+                    let v = self.gmodel.text().trim().to_string();
+                    if !v.is_empty() {
+                        cx.fx.save_config.push(("gemini".into(), "groq_model".into(), toml_str(&v)));
+                        self.say("Groq model saved", true);
                     }
                 }
                 Focus::None | Focus::ComboTarget | Focus::ComboFind => {}
@@ -516,7 +557,8 @@ impl Module for Settings {
             8 => self.dock(ui, body),
             9 => self.glass(ui, body),
             10 => self.combos(ui, body),
-            _ => self.radial(ui, body),
+            11 => self.radial(ui, body),
+            _ => self.desk_tab(ui, body),
         }
         if long {
             ui.p.pop_clip();
@@ -815,14 +857,7 @@ impl Settings {
             "appearance",
             "glass_look",
         );
-        toggle_row(
-            ui,
-            row_rect(body, 13),
-            "Live glass while media plays",
-            a.glass_live,
-            "appearance",
-            "glass_live",
-        );
+        toggle_row(ui, row_rect(body, 13), "Live glass while media plays", a.glass_live, "appearance", "glass_live");
         slider_row(
             ui,
             row_rect(body, 14),
@@ -833,24 +868,25 @@ impl Settings {
             "appearance",
             "max_fps",
         );
-        toggle_row(
-            ui,
-            row_rect(body, 15),
-            "Lighter animations (less CPU)",
-            a.lite_motion,
-            "appearance",
-            "lite_motion",
-        );
+        toggle_row(ui, row_rect(body, 15), "Lighter animations (less CPU)", a.lite_motion, "appearance", "lite_motion");
         toggle_row(ui, row_rect(body, 16), "Monochrome icons", a.mono_icons, "appearance", "mono_icons");
-        toggle_row(ui, row_rect(body, 17), "Blur between pages (instead of sliding)", a.page_blur, "appearance", "page_blur");
         toggle_row(
             ui,
-            row_rect(body, 18),
-            "Launcher inside the notch (off = Tuna's launcher)",
-            self.cfg.launcher.alcove,
-            "launcher",
-            "alcove",
+            row_rect(body, 17),
+            "Blur between pages (instead of sliding)",
+            a.page_blur,
+            "appearance",
+            "page_blur",
         );
+        // which launcher answers the hotkeys: Tuna's, the one inside the notch, or the Mac 27 look
+        let row = row_rect(body, 18);
+        label(ui, row, "Launcher");
+        let sel = if self.cfg.launcher.mac27 { 2 } else { usize::from(self.cfg.launcher.alcove) };
+        let seg = Rect::new(row.right() - 296.0, row.y + 3.0, 288.0, row.h - 6.0);
+        if let Some(i) = segmented(ui, seg, &["Tuna", "Notch", "Mac 27"], Some(sel), accent) {
+            put(ui, "launcher", "alcove", (i == 1).to_string());
+            put(ui, "launcher", "mac27", (i == 2).to_string());
+        }
         for (i, (name, val, key)) in [
             ("Page switch time (higher = slower)", a.page_time, "page_time"),
             ("Notch close time (higher = slower)", a.close_time, "close_time"),
@@ -859,17 +895,139 @@ impl Settings {
         .into_iter()
         .enumerate()
         {
-            slider_row(
-                ui,
-                row_rect(body, 19 + i),
-                name,
-                val,
-                (0.4, 2.5),
-                format!("{val:.1}×"),
-                "appearance",
-                key,
-            );
+            slider_row(ui, row_rect(body, 19 + i), name, val, (0.4, 2.5), format!("{val:.1}×"), "appearance", key);
         }
+        slider_row(
+            ui,
+            row_rect(body, 22),
+            "Page spring (0 = none)",
+            a.page_spring,
+            (0.0, 1.0),
+            format!("{:.0}%", a.page_spring * 100.0),
+            "appearance",
+            "page_spring",
+        );
+        toggle_row(
+            ui,
+            row_rect(body, 23),
+            "Dynamic Island (floating, instead of the notch)",
+            a.island,
+            "appearance",
+            "island",
+        );
+        toggle_row(
+            ui,
+            row_rect(body, 24),
+            "True Gaussian blur (off = quicker, rougher blur)",
+            a.true_blur,
+            "appearance",
+            "true_blur",
+        );
+        toggle_row(
+            ui,
+            row_rect(body, 25),
+            "Glass weather icons (off = plain line icons)",
+            a.glass_icons,
+            "appearance",
+            "glass_icons",
+        );
+        toggle_row(ui, row_rect(body, 26), "Animated weather icons", a.animated_icons, "appearance", "animated_icons");
+        toggle_row(
+            ui,
+            row_rect(body, 27),
+            "Launcher as a floating island (the notch stays a notch)",
+            self.cfg.launcher.island_style,
+            "launcher",
+            "island_style",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 28),
+            "Notch position: left / right (pixels)",
+            a.offset_x,
+            (-800.0, 800.0),
+            format!("{:+.0}", a.offset_x),
+            "appearance",
+            "offset_x",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 29),
+            "Notch position: down from the top (island when above 0)",
+            a.offset_y,
+            (0.0, 400.0),
+            format!("{:.0}", a.offset_y),
+            "appearance",
+            "offset_y",
+        );
+        toggle_row(
+            ui,
+            row_rect(body, 30),
+            "Keep the notch on top of other windows",
+            a.keep_on_top,
+            "appearance",
+            "keep_on_top",
+        );
+        let m = &self.cfg.menubar;
+        toggle_row(ui, row_rect(body, 31), "Top bar (menu bar across the screen)", m.enabled, "menubar", "enabled");
+        toggle_row(
+            ui,
+            row_rect(body, 32),
+            "Top bar: hide until the pointer touches the top edge",
+            m.auto_hide,
+            "menubar",
+            "auto_hide",
+        );
+        toggle_row(ui, row_rect(body, 33), "Top bar: 24-hour clock", m.clock_24h, "menubar", "clock_24h");
+        toggle_row(
+            ui,
+            row_rect(body, 35),
+            "Top bar: menus as frosted glass cards (off: plain panel)",
+            m.glass_menus,
+            "menubar",
+            "glass_menus",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 34),
+            "Top bar: dark wash behind the words",
+            m.opacity,
+            (0.0, 0.9),
+            format!("{:.0}%", m.opacity * 100.0),
+            "menubar",
+            "opacity",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 36),
+            "Top bar: card tint (low = clear frosted glass)",
+            m.glass_blur,
+            (0.0, 1.0),
+            format!("{:.0}%", m.glass_blur * 100.0),
+            "menubar",
+            "glass_blur",
+        );
+        // hot corners: what each corner of the main screen does when the pointer rests in it
+        let opts = ["Off", "Mission", "Desktop", "Alerts", "Lock", "Search"];
+        let keys = ["off", "mission", "desktop", "notifications", "lock", "spotlight"];
+        let acc = ui.accent;
+        let corners = [
+            ("Hot corner: top left", "corner_tl", m.corner_tl.clone()),
+            ("Hot corner: top right", "corner_tr", m.corner_tr.clone()),
+            ("Hot corner: bottom left", "corner_bl", m.corner_bl.clone()),
+            ("Hot corner: bottom right", "corner_br", m.corner_br.clone()),
+        ];
+        for (n, (name, key, now)) in corners.into_iter().enumerate() {
+            let row = row_rect(body, 37 + n);
+            label(ui, row, name);
+            let sel = keys.iter().position(|k| k.eq_ignore_ascii_case(now.trim()));
+            let seg = Rect::new(row.right() - 392.0, row.y + 3.0, 384.0, row.h - 6.0);
+            if let Some(i) = segmented(ui, seg, &opts, sel, acc) {
+                put(ui, "menubar", key, toml_str(keys[i]));
+            }
+        }
+        let genie = self.cfg.dock.genie;
+        toggle_row(ui, row_rect(body, 41), "Dock: genie effect when minimizing", genie, "dock", "genie");
     }
 
     fn home(&mut self, ui: &mut Ui, body: Rect) {
@@ -966,6 +1124,83 @@ impl Settings {
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
             &TextStyle::new(11.5, palette::TEXT_FAINT),
         );
+    }
+
+    /// Settings -> Widgets: which desktop widgets are on and how big; an icon can be dragged onto the desktop.
+    fn desk_tab(&mut self, ui: &mut Ui, body: Rect) {
+        let accent = ui.accent;
+        let mut specs = crate::desk::parse_items(&self.cfg.desk.items);
+        if ui.input.down.is_none() {
+            self.wdrag = false;
+        }
+        ui.p.text(
+            "Switch a widget on and pick its size, or drag its icon onto the desktop. Drag them around there afterwards.",
+            Rect::new(body.x + 2.0, body.y, body.w, 18.0),
+            &TextStyle::new(12.0, palette::TEXT_DIM),
+        );
+        let mut changed = false;
+        for (i, (id, name, icon)) in crate::desk::CHOICES.iter().enumerate() {
+            let row = row_rect(body, i + 1);
+            let tile = Rect::new(row.x + 2.0, row.y + 2.0, row.h - 4.0, row.h - 4.0);
+            let at = specs.iter().position(|s| s.id == *id);
+            ui.p.fill_rounded(tile, 10.0, Color::white(if ui.hovered(tile) { 0.14 } else { 0.08 }));
+            ui.p.icon(*icon, tile.inset(8.0), Color::white(0.92));
+            ui.p.text(
+                name,
+                Rect::new(tile.right() + 12.0, row.y, 220.0, row.h),
+                &TextStyle::new(13.0, Color::white(0.95)),
+            );
+            let sz = Rect::new(row.right() - 62.0 - 166.0, row.y + 4.0, 166.0, row.h - 8.0);
+            let sel = at.map(|k| specs[k].size as usize);
+            if let Some(k) = segmented(ui, sz, &["Small", "Medium", "Large"], sel, accent) {
+                match at {
+                    Some(a) => specs[a].size = k as u8,
+                    None => specs.push(crate::desk::Spec {
+                        id: id.to_string(),
+                        size: k as u8,
+                        x: crate::desk::AUTO,
+                        y: crate::desk::AUTO,
+                    }),
+                }
+                changed = true;
+            }
+            let sw = Rect::new(row.right() - 54.0, row.y, 48.0, row.h);
+            if switch(ui, sw, at.is_some(), accent) {
+                match at {
+                    Some(a) => {
+                        specs.remove(a);
+                    }
+                    None => specs.push(crate::desk::Spec {
+                        id: id.to_string(),
+                        size: 1,
+                        x: crate::desk::AUTO,
+                        y: crate::desk::AUTO,
+                    }),
+                }
+                changed = true;
+            }
+            if !self.wdrag && ui.input.down.is_some_and(|d| tile.contains(d.0, d.1)) {
+                self.wdrag = true;
+                crate::desk::drag_from_icon(self.cfg.desk.items.clone(), id.to_string(), self.cfg.appearance.scale);
+            }
+        }
+        let row = row_rect(body, crate::desk::CHOICES.len() + 1);
+        let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
+        if ui.pill_button(
+            Rect::new(row.x, row.y + 2.0, 190.0, row.h - 4.0),
+            "Reset positions",
+            Some(Icon::Refresh),
+            style,
+        ) {
+            for s in specs.iter_mut() {
+                s.x = crate::desk::AUTO;
+                s.y = crate::desk::AUTO;
+            }
+            changed = true;
+        }
+        if changed {
+            put(ui, "desk", "items", crate::desk::list_value(&specs));
+        }
     }
 
     fn notch(&mut self, ui: &mut Ui, body: Rect) {
@@ -1122,11 +1357,25 @@ impl Settings {
             "launcher",
             "size",
         );
-        toggle_row(ui, row_rect(body, 16), "Liquid glass: dock", d.glass, "dock", "glass");
-        toggle_row(ui, row_rect(body, 17), "Liquid glass: launcher", l.glass, "launcher", "glass");
-        toggle_row(ui, row_rect(body, 18), "Launcher: live blur (hides it from screenshots)", l.live, "launcher", "live");
-        toggle_row(ui, row_rect(body, 20), "Launcher: one box (off = two boxes)", l.single_box, "launcher", "single_box");
-        toggle_row(ui, row_rect(body, 21), "Launcher: the single box is a square", l.square_box, "launcher", "square_box");
+        label(ui, row_rect(body, 16), "Dock: live blur (always on)");
+        label(ui, row_rect(body, 17), "Launcher: live blur (always on)");
+        label(ui, row_rect(body, 18), "Menu bar: live blur (always on)");
+        toggle_row(
+            ui,
+            row_rect(body, 20),
+            "Launcher: one box (off = two boxes)",
+            l.single_box,
+            "launcher",
+            "single_box",
+        );
+        toggle_row(
+            ui,
+            row_rect(body, 21),
+            "Launcher: the single box is a square",
+            l.square_box,
+            "launcher",
+            "square_box",
+        );
         slider_row(
             ui,
             row_rect(body, 22),
@@ -1154,6 +1403,162 @@ impl Settings {
             format!("{:.0}%", l.tint * 100.0),
             "launcher",
             "tint",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 24),
+            "Mac 27: search bar blur (0 = clear)",
+            l.blur_bar,
+            (0.0, 1.0),
+            format!("{:.0}%", l.blur_bar * 100.0),
+            "launcher",
+            "blur_bar",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 25),
+            "Mac 27: Siri card blur (0 = clear)",
+            l.blur_card,
+            (0.0, 1.0),
+            format!("{:.0}%", l.blur_card * 100.0),
+            "launcher",
+            "blur_card",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 26),
+            "Mac 27: results panel blur (0 = clear)",
+            l.blur_panel,
+            (0.0, 1.0),
+            format!("{:.0}%", l.blur_panel * 100.0),
+            "launcher",
+            "blur_panel",
+        );
+        toggle_row(ui, row_rect(body, 27), "Mac 27: glassy blur (off = classic)", l.glass_fx, "launcher", "glass_fx");
+        toggle_row(
+            ui,
+            row_rect(body, 28),
+            "Mac 27: Ask Siri in right-click menu",
+            l.ask_siri_menu,
+            "launcher",
+            "ask_siri_menu",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 29),
+            "Glass edge bend: launcher, menus (0 = off)",
+            l.glass_lens,
+            (0.0, 1.0),
+            format!("{:.0}%", l.glass_lens * 100.0),
+            "launcher",
+            "glass_lens",
+        );
+        toggle_row(ui, row_rect(body, 34), "Glass edge bend on the dock too", l.glass_dock, "launcher", "glass_dock");
+        toggle_row(
+            ui,
+            row_rect(body, 35),
+            "Glass edge: Apple's way (shows what is past the edge)",
+            l.glass_out,
+            "launcher",
+            "glass_out",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 36),
+            "Launcher blur (0 = Windows' blur)",
+            l.own_blur,
+            (0.0, 1.0),
+            if l.own_blur <= 0.0 { "Windows".to_string() } else { format!("{:.0}%", l.own_blur * 100.0) },
+            "launcher",
+            "own_blur",
+        );
+        toggle_row(
+            ui,
+            row_rect(body, 41),
+            "Results blur fades all the way to light (off: fades gently)",
+            l.blur_fade_strong,
+            "launcher",
+            "blur_fade_strong",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 39),
+            "Glass rim width (how much of the edge bends)",
+            l.glass_band,
+            (8.0, 160.0),
+            format!("{:.0} px", l.glass_band),
+            "launcher",
+            "glass_band",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 40),
+            "Glass bend depth",
+            l.glass_pull,
+            (0.3, 4.0),
+            format!("{:.0}%", l.glass_pull * 100.0),
+            "launcher",
+            "glass_pull",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 37),
+            "Siri orb size",
+            l.orb_size,
+            (0.7, 2.2),
+            format!("{:.0}%", l.orb_size * 100.0),
+            "launcher",
+            "orb_size",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 38),
+            "Siri orb up / down",
+            l.orb_y,
+            (-60.0, 300.0),
+            format!("{:+.0}", l.orb_y),
+            "launcher",
+            "orb_y",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 30),
+            "Mac 27: search bar width",
+            l.bar_width,
+            (1.0, 2.0),
+            format!("{:.0}%", l.bar_width * 100.0),
+            "launcher",
+            "bar_width",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 31),
+            "Mac 27: edge light thickness",
+            l.lit_width,
+            (0.4, 2.5),
+            format!("{:.2}", l.lit_width),
+            "launcher",
+            "lit_width",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 32),
+            "Mac 27: edge light brightness",
+            l.lit_bright,
+            (0.0, 2.0),
+            format!("{:.0}%", l.lit_bright * 100.0),
+            "launcher",
+            "lit_bright",
+        );
+        slider_row(
+            ui,
+            row_rect(body, 33),
+            "Mac 27: edge light length",
+            l.lit_fade,
+            (0.08, 0.45),
+            format!("{:.0}%", l.lit_fade * 100.0),
+            "launcher",
+            "lit_fade",
         );
     }
 
@@ -1563,16 +1968,7 @@ impl Settings {
         toggle_row(ui, row_rect(body, 0), "Radial menu (Win+M)", r.enabled, "radial", "enabled");
         toggle_row(ui, row_rect(body, 1), "Hide the Windows taskbar", r.hide_taskbar, "radial", "hide_taskbar");
         toggle_row(ui, row_rect(body, 2), "Tuna dark look", r.tuna, "radial", "tuna");
-        slider_row(
-            ui,
-            row_rect(body, 3),
-            "Glass blur",
-            r.blur,
-            (0.0, 3.0),
-            format!("{:.1}", r.blur),
-            "radial",
-            "blur",
-        );
+        slider_row(ui, row_rect(body, 3), "Glass blur", r.blur, (0.0, 3.0), format!("{:.1}", r.blur), "radial", "blur");
         slider_row(
             ui,
             row_rect(body, 4),
@@ -1659,7 +2055,7 @@ impl Settings {
         label(ui, row, "Model");
         let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
         let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
-        if self.model.draw(ui, field, "gemini-2.5-flash", blue, self.focus == Focus::Model) {
+        if self.model.draw(ui, field, "gemini-4-hydrogen", blue, self.focus == Focus::Model) {
             self.focus = Focus::Model;
             ui.fx.keyboard_focus = Some(true);
         }
@@ -1693,9 +2089,77 @@ impl Settings {
             self.say("Saved key removed", true);
         }
 
+        let orange = Color::hex(0xF55036);
         let row = row_rect(body, 3);
+        label(ui, row, "Groq key");
+        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
+        let hint = if self.has_gkey { "Saved. Paste a new key to replace it" } else { "Paste your key (gsk_\u{2026})" };
+        if self.gkey.draw(ui, field, hint, orange, self.focus == Focus::GKey) {
+            self.focus = Focus::GKey;
+            ui.fx.keyboard_focus = Some(true);
+        }
+        let can = !self.gkey.is_empty();
+        let style =
+            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
+        if ui.pill_button(save, "Save", None, style) && can {
+            self.save_gkey();
+            self.focus = Focus::None;
+            ui.fx.keyboard_focus = Some(false);
+        }
+
+        let row = row_rect(body, 4);
+        label(ui, row, "Groq model");
+        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
+        if self.gmodel.draw(ui, field, "openai/gpt-oss-20b", orange, self.focus == Focus::GModel) {
+            self.focus = Focus::GModel;
+            ui.fx.keyboard_focus = Some(true);
+        }
+        if ui.pill_button(save, "Save", None, ButtonStyle::inverted()) {
+            let v = self.gmodel.text().trim().to_string();
+            if !v.is_empty() {
+                put(ui, "gemini", "groq_model", toml_str(&v));
+                self.say("Groq model saved", true);
+            }
+            self.focus = Focus::None;
+            ui.fx.keyboard_focus = Some(false);
+        }
+
+        let row = row_rect(body, 5);
+        let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
+        if ui.pill_button(
+            Rect::new(row.x, row.y + 2.0, 190.0, row.h - 4.0),
+            "Get a free Groq key",
+            Some(Icon::Link),
+            style,
+        ) {
+            shell_open("https://console.groq.com/keys");
+        }
+        if self.has_gkey
+            && ui.pill_button(
+                Rect::new(row.x + 198.0, row.y + 2.0, 170.0, row.h - 4.0),
+                "Remove Groq key",
+                Some(Icon::Trash),
+                style,
+            )
+        {
+            dotenv::set_saved(crate::sys::stt::KEY_VAR, "");
+            self.has_gkey = dotenv::get_saved_first(crate::sys::stt::KEY_VAR).is_some();
+            self.say("Saved Groq key removed", true);
+        }
+
+        let row = row_rect(body, 6);
+        label(ui, row, "Answer with");
+        let sel = usize::from(self.cfg.gemini.provider.trim().eq_ignore_ascii_case("gemini"));
+        let seg = Rect::new(row.right() - 232.0, row.y + 3.0, 224.0, row.h - 6.0);
+        if let Some(i) = segmented(ui, seg, &["Groq", "Gemini"], Some(sel), _accent) {
+            put(ui, "gemini", "provider", toml_str(["groq", "gemini"][i]));
+        }
+
+        let row = row_rect(body, 7);
         ui.p.text(
-            "The key stays on this PC (in your DynamicNotch folder), never in config.toml.",
+            "Keys stay on this PC, never in config.toml. If one service is busy, the other answers.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
             &TextStyle::new(11.5, palette::TEXT_FAINT),
         );

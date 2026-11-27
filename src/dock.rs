@@ -11,29 +11,31 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellLinkW, ShellLink, SIGDN_FILESYSPATH};
+use std::time::Instant;
+use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_EXCLUDED_FROM_PEEK,
     DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, GetMonitorInfoW, SetWindowRgn, HMONITOR, MONITORINFO};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::WindowsAndMessaging::*;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::Instant;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellLinkW, ShellLink, SIGDN_FILESYSPATH};
+use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::Compositor;
 
 use crate::config::DockCfg;
@@ -164,7 +166,15 @@ impl Dock {
         });
         DOCK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         let hook = unsafe {
-            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT)
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
         };
         let (glass_tx, glass_rx) = channel();
         Ok(Self {
@@ -228,7 +238,8 @@ impl Dock {
         self.cfg.items.retain(|s| !s.trim().is_empty());
         // the bending glass edge: a new look in Settings -> Glass (or switching it off) makes the rim again
         let tune = crate::refract::Tune::from(glass);
-        let bend = cfg.glass && cfg.refract;
+        // the old edge made from screen copies is off: the graphics card bends the glass now (see `draw`)
+        let bend = false;
         if tune != self.tune || !bend {
             self.tune = tune;
             self.glass = None;
@@ -263,7 +274,8 @@ impl Dock {
                 crate::taskbar::recover_taskbar();
             }
         }
-        let items_changed = old.items != cfg.items || old.show_running != cfg.show_running || old.hide_apps != cfg.hide_apps;
+        let items_changed =
+            old.items != cfg.items || old.show_running != cfg.show_running || old.hide_apps != cfg.hide_apps;
         if items_changed || self.items.is_empty() {
             self.pinned = cfg.items.iter().filter(|s| !s.trim().is_empty()).map(|s| parse_item(s)).collect();
             share_pins(&self.pinned);
@@ -338,7 +350,8 @@ impl Dock {
             let room = (work.right - work.left) as f32 / scale - 8.0;
             let win_w = (rest + 2.0 * pad + base * (mag - 1.0) * 2.4 + 24.0).min(room).max(120.0);
             let win_w = if self.picker { win_w.max(PICK_W + 16.0).min(room.max(PICK_W + 16.0)) } else { win_w };
-            let win_h = base * mag + 2.0 * pad + 44.0 + self.foot().max(FOOT) - FOOT + if self.picker { PICK_H + 12.0 } else { 0.0 };
+            let win_h = base * mag + 2.0 * pad + 44.0 + self.foot().max(FOOT) - FOOT
+                + if self.picker { PICK_H + 12.0 } else { 0.0 };
             let (wpx, hpx) = ((win_w * scale).ceil() as i32, (win_h * scale).ceil() as i32);
             let x = (work.left + work.right) / 2 - wpx / 2;
             let lift = if self.cfg.auto_hide || self.cfg.melt { 0 } else { (self.cfg.bottom_margin * scale) as i32 };
@@ -399,7 +412,12 @@ impl Dock {
             let (divider, _) = self.divider_flags();
             let lay = layout(&divider, self.win_w, self.sizes().0, self.sizes().1, self.sizes().2, 0.0, 0.0);
             let bar = self.bar_rect(&lay);
-            (((bar.x - e) * s).floor() as i32, hpx - (4.0 * s).ceil() as i32, ((bar.right() + e) * s).ceil() as i32, hpx)
+            (
+                ((bar.x - e) * s).floor() as i32,
+                hpx - (4.0 * s).ceil() as i32,
+                ((bar.right() + e) * s).ceil() as i32,
+                hpx,
+            )
         } else {
             let (divider, _) = self.divider_flags();
             let lay = layout(&divider, self.win_w, self.sizes().0, self.sizes().1, self.sizes().2, 0.0, 0.0);
@@ -518,18 +536,31 @@ impl Dock {
         let (divider, _) = self.divider_flags();
         let engage = if self.drag.is_some() { 0.0 } else { self.engage };
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, engage);
-        let bar = self.bar_rect(&lay);
+        // BAR_STILL: the bar keeps its resting size and place; only the icons grow (and may reach past its ends)
+        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
         let radius = bar.h * 0.36;
         let sc = self.scale;
         let dy = self.hide_t * (bar.h + self.foot() + 6.0);
         let op = self.cfg.opacity;
-        self.host.set_backdrop_rounded(
-            Rect::new(bar.x * sc, (bar.y + dy) * sc, bar.w * sc, (bar.h + if self.cfg.melt { radius } else { 0.0 }) * sc),
+        let dock_glass = (
+            Rect::new(
+                bar.x * sc,
+                (bar.y + dy) * sc,
+                bar.w * sc,
+                (bar.h + if self.cfg.melt { radius } else { 0.0 }) * sc,
+            ),
             radius * sc,
             if self.hide_t > 0.98 || !self.cfg.glass { 0.0 } else { self.cfg.blur },
         );
-        let hover =
-            if self.engage_to > 0.5 && self.hide_t < 0.3 && self.drag.is_none() { hit(&lay, &self.cells, bar, base, mag, self.mx_to, self.my) } else { None };
+        // the bar is a piece of glass like the menus': Windows' live blur, bent at its edge by the graphics card
+        self.host.set_backdrop_rounded(Rect::new(0.0, 0.0, 0.0, 0.0), 0.0, 0.0);
+        self.host.set_glass_bend(if crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
+        self.host.set_glass(&[dock_glass]);
+        let hover = if self.engage_to > 0.5 && self.hide_t < 0.3 && self.drag.is_none() {
+            hit(&lay, &self.cells, bar, base, mag, self.mx_to, self.my)
+        } else {
+            None
+        };
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(e) => {
@@ -575,7 +606,12 @@ impl Dock {
                         p.fill_geometry(&g, Color::white(self.cfg.rim_bright));
                     }
                 } else {
-                    p.stroke_rounded(bar.inset(rw * 0.5), (radius - rw * 0.5).max(0.0), rw, Color::white(self.cfg.rim_bright));
+                    p.stroke_rounded(
+                        bar.inset(rw * 0.5),
+                        (radius - rw * 0.5).max(0.0),
+                        rw,
+                        Color::white(self.cfg.rim_bright),
+                    );
                 }
             }
             let icon_bottom = bar.bottom() - pad;
@@ -588,9 +624,20 @@ impl Dock {
                 let it = &self.items[i];
                 // a press squeezes the icon a little
                 let dragged = self.drag == Some(i);
-                let sq = if dragged { 1.06 } else if self.pressed == Some(i) { 0.9 } else { 1.0 };
+                let sq = if dragged {
+                    1.06
+                } else if self.pressed == Some(i) {
+                    0.9
+                } else {
+                    1.0
+                };
                 let s = wd * sq;
                 let mut r = Rect::new(x + (wd - s) * 0.5, icon_bottom - s, s, s);
+                r.y -= bounce_lift(&it.key, it.hwnd != 0) * base * 0.55;
+                SPOTS.with(|m| {
+                    m.borrow_mut()
+                        .insert(it.path.to_lowercase(), (r.cx() * self.scale, r.cy() * self.scale, r.w * self.scale));
+                });
                 if dragged {
                     // follows the pointer, a little lifted
                     r = Rect::new(self.drag_x - s * 0.5, icon_bottom - s - 8.0, s, s);
@@ -634,7 +681,11 @@ impl Dock {
                 p.text("Done", done, &TextStyle::new(12.0, Color::white(0.95)).semibold().center());
                 let vis = ((PICK_H - 56.0) / PICK_ROW) as usize;
                 if self.apps.is_empty() {
-                    p.text("No apps found", Rect::new(pw.x, pw.y + 60.0, pw.w, 30.0), &TextStyle::new(11.0, Color::white(0.45)).center());
+                    p.text(
+                        "No apps found",
+                        Rect::new(pw.x, pw.y + 60.0, pw.w, 30.0),
+                        &TextStyle::new(11.0, Color::white(0.45)).center(),
+                    );
                 }
                 let name_st = TextStyle::new(13.0, Color::white(0.92));
                 let pill_st = TextStyle::new(11.5, Color::white(0.9)).semibold().center();
@@ -650,9 +701,10 @@ impl Dock {
                         None => p.fill_rounded(ir, 7.0, Color::white(0.14)),
                     }
                     p.text(&it.label, Rect::new(row.x + 46.0, row.y, row.w - 46.0 - 80.0, row.h), &name_st);
-                    let on = self.pinned.iter().any(|q| {
-                        q.label.eq_ignore_ascii_case(&it.label) || q.path.eq_ignore_ascii_case(&it.path)
-                    });
+                    let on = self
+                        .pinned
+                        .iter()
+                        .any(|q| q.label.eq_ignore_ascii_case(&it.label) || q.path.eq_ignore_ascii_case(&it.path));
                     let pill = Rect::new(row.right() - 72.0, row.y + (row.h - 24.0) * 0.5, 64.0, 24.0);
                     if on {
                         p.fill_rounded(pill, 12.0, Color::white(0.92));
@@ -967,8 +1019,7 @@ impl Dock {
             !(p.label.eq_ignore_ascii_case(&name) || p.path.eq_ignore_ascii_case(&path))
         });
         if items.len() == before {
-            let target =
-                resolve_lnk(&path).filter(|t| t.to_ascii_lowercase().ends_with(".exe")).unwrap_or(path);
+            let target = resolve_lnk(&path).filter(|t| t.to_ascii_lowercase().ends_with(".exe")).unwrap_or(path);
             items.push(format!("{name}|{target}"));
         }
         self.cfg.items = items;
@@ -1035,7 +1086,9 @@ impl Dock {
         let (divider, _) = self.divider_flags();
         let engage = if self.drag.is_some() { 0.0 } else { self.engage };
         let lay = layout(&divider, self.win_w, base, mag, gap, self.mx, engage);
-        let bar = self.bar_rect(&lay);
+        // the glass edge is made for the resting bar (it never changes size now)
+        let _ = &lay;
+        let bar = self.bar_rect(&layout(&divider, self.win_w, base, mag, gap, self.mx, 0.0));
         let sc = self.scale;
         let (wx, wy) = ((bar.x * sc).round() as i32, (bar.y * sc).round() as i32);
         let (bw, bh) = ((bar.w * sc).round() as i32, (bar.h * sc).round() as i32);
@@ -1114,7 +1167,7 @@ impl Dock {
             self.engage = self.engage_to;
         }
         self.draw(gfx);
-        if self.mx == self.mx_to && self.engage == self.engage_to && self.hide_t == self.hide_to {
+        if self.mx == self.mx_to && self.engage == self.engage_to && self.hide_t == self.hide_to && !bouncing() {
             self.anim_on = false;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_ANIM);
@@ -1132,13 +1185,19 @@ impl Dock {
     fn activate(&mut self, i: usize) {
         let Some(it) = self.items.get(i) else { return };
         if it.hwnd != 0 {
-            sys::activate_window(it.hwnd);
+            // a minimized window pours back out of its icon (the genie effect), any other comes to the front
+            if !crate::genie::restore(it.hwnd) {
+                sys::activate_window(it.hwnd);
+            }
         } else {
             sys::shell_open(&it.path);
+            // the icon hops until the app's window is there (as on a Mac)
+            bounce_start(&it.key);
             // look again soon, the new window should show its dot
             unsafe {
                 SetTimer(Some(self.hwnd), T_SCAN, 1000, None);
             }
+            self.start_anim();
         }
     }
 }
@@ -1163,6 +1222,78 @@ impl Drop for Dock {
 }
 
 // -- layout --------------------------------------------------------------------------------------------
+
+thread_local! {
+    /// BOUNCE: the icon that hops while its app starts: its key, when the hopping began, and the hop after which it
+    /// stops (set once the app's window is there).
+    static BOUNCE: std::cell::RefCell<Option<(String, Instant, Option<u32>)>> = const { std::cell::RefCell::new(None) };
+}
+thread_local! {
+    /// Where each app's icon was drawn last (its path, lowercase): the middle (window pixels) and the size, for the
+    /// genie effect to pour a window into.
+    static SPOTS: std::cell::RefCell<HashMap<String, (f32, f32, f32)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Where the icon of the app with this exe is on the screen: its middle (pixels) and its size; None when the dock
+/// does not show it.
+pub(crate) fn spot_for(exe: &str) -> Option<(f32, f32, f32)> {
+    if exe.is_empty() {
+        return None;
+    }
+    let exe = exe.to_lowercase();
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_string();
+    let (x, y, s) = SPOTS.with(|m| {
+        let m = m.borrow();
+        m.get(&exe)
+            .copied()
+            .or_else(|| m.iter().find(|(k, _)| k.rsplit(['\\', '/']).next() == Some(name.as_str())).map(|(_, v)| *v))
+    })?;
+    let h = DOCK_HWND.load(Ordering::Relaxed);
+    if h == 0 {
+        return None;
+    }
+    let mut wr = windows::Win32::Foundation::RECT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(h as *mut _), &mut wr) }.ok()?;
+    Some((wr.left as f32 + x, wr.top as f32 + y, s))
+}
+
+/// One hop, in seconds, and the longest an icon hops for an app that never shows a window.
+const HOP: f32 = 0.62;
+const HOP_MAX: f32 = 8.0;
+
+fn bounce_start(key: &str) {
+    BOUNCE.with(|b| *b.borrow_mut() = Some((key.to_string(), Instant::now(), None)));
+}
+
+fn bouncing() -> bool {
+    BOUNCE.with(|b| b.borrow().is_some())
+}
+
+/// How high the icon with `key` is lifted right now (0 - 1 of a hop); the hopping ends once the app's window is there
+/// and the hop in the air has landed.
+fn bounce_lift(key: &str, has_window: bool) -> f32 {
+    BOUNCE.with(|b| {
+        let mut b = b.borrow_mut();
+        let (done, lift) = match b.as_mut() {
+            Some((k, t0, stop)) if k.as_str() == key => {
+                let t = t0.elapsed().as_secs_f32();
+                let n = (t / HOP) as u32;
+                if has_window && stop.is_none() {
+                    *stop = Some(n + 1);
+                }
+                let p = (t / HOP).fract();
+                // up quickly, a soft stop at the top, down again: a parabola
+                (stop.is_some_and(|s| n >= s) || t > HOP_MAX, 4.0 * p * (1.0 - p))
+            }
+            _ => return 0.0,
+        };
+        if done {
+            *b = None;
+            return 0.0;
+        }
+        lift
+    })
+}
 
 /// Where each cell of the dock sits for a pointer at `mx` (x in dips inside the window).
 /// `divider[k]` marks a thin separator; icons grow in a bell curve around the pointer (`engage`
@@ -1226,7 +1357,15 @@ fn parse_item(s: &str) -> Item {
     let path = expand_env(path);
     let exe = if path.to_ascii_lowercase().ends_with(".exe") { path.clone() } else { String::new() };
     let label = if label.is_empty() { nice_name(&path) } else { label.to_string() };
-    with_key(Item { label, path, exe, png: (!png.is_empty()).then(|| png.to_string()), pinned: true, hwnd: 0, key: String::new() })
+    with_key(Item {
+        label,
+        path,
+        exe,
+        png: (!png.is_empty()).then(|| png.to_string()),
+        pinned: true,
+        hwnd: 0,
+        key: String::new(),
+    })
 }
 
 fn with_key(mut it: Item) -> Item {
@@ -1382,7 +1521,13 @@ pub fn icon_for(label: &str, path: &str) -> Option<ImageData> {
 /// The white rim of the melted dock as one filled outline: round top corners, straight sides and
 /// concave feet that flare out and end flat on the screen edge (the notch's shape, upside down).
 /// The outline continues below the window, so no line shows along the screen edge.
-fn melt_ring(p: &Painter, bar: Rect, r: f32, e: f32, w: f32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Geometry> {
+fn melt_ring(
+    p: &Painter,
+    bar: Rect,
+    r: f32,
+    e: f32,
+    w: f32,
+) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Geometry> {
     let (x0, x1, t, b) = (bar.x, bar.right(), bar.y, bar.bottom());
     let h = w * 0.5;
     let e = e.min(bar.h * 0.5).max(h + 0.5);
@@ -1410,7 +1555,7 @@ fn melt_ring(p: &Painter, bar: Rect, r: f32, e: f32, w: f32) -> Option<windows::
 
 // -- open windows -------------------------------------------------------------------------------------
 
-/// The apps with a normal window right now: (exe path, one of its windows), topmost first.
+// The apps with a normal window right now: (exe path, one of its windows), topmost first.
 thread_local! {
     /// pid -> exe path, kept between scans so each pass doesn't reopen every process.
     static EXE_CACHE: std::cell::RefCell<HashMap<u32, String>> = std::cell::RefCell::new(HashMap::new());
@@ -1443,7 +1588,10 @@ fn running_apps(hide: &[String]) -> Vec<(String, isize)> {
             continue;
         }
         let file = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-        if SKIP_EXE.contains(&file.as_str()) || hide.iter().any(|h| h.trim().eq_ignore_ascii_case(&file)) || out.iter().any(|o| o.0.eq_ignore_ascii_case(&path)) {
+        if SKIP_EXE.contains(&file.as_str())
+            || hide.iter().any(|h| h.trim().eq_ignore_ascii_case(&file))
+            || out.iter().any(|o| o.0.eq_ignore_ascii_case(&path))
+        {
             continue;
         }
         out.push((path, h));
@@ -1643,7 +1791,10 @@ fn scan_start_menu() -> Vec<Item> {
         }
     }
     let mut found: Vec<(String, String)> = Vec::new();
-    for (var, tail) in [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")] {
+    for (var, tail) in [
+        ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+    ] {
         if let Ok(base) = std::env::var(var) {
             walk(&Path::new(&base).join(tail), 0, &mut found);
         }
@@ -1656,7 +1807,15 @@ fn scan_start_menu() -> Vec<Item> {
     found
         .into_iter()
         .map(|(name, path)| {
-            with_key(Item { label: name, path, exe: String::new(), png: None, pinned: false, hwnd: 0, key: String::new() })
+            with_key(Item {
+                label: name,
+                path,
+                exe: String::new(),
+                png: None,
+                pinned: false,
+                hwnd: 0,
+                key: String::new(),
+            })
         })
         .collect()
 }
@@ -1673,7 +1832,11 @@ fn context_menu(hwnd: HWND, lp: LPARAM) {
     let cmd = unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         if let Some((label, _, pinned)) = &target {
-            let t = wstr(&if *pinned { format!("Remove {label} from the dock") } else { format!("Keep {label} in the dock") });
+            let t = wstr(&if *pinned {
+                format!("Remove {label} from the dock")
+            } else {
+                format!("Keep {label} in the dock")
+            });
             let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(t.as_ptr()));
             let ci = wstr("Change icon…");
             let di = wstr("Use the default icon");
@@ -1686,7 +1849,14 @@ fn context_menu(hwnd: HWND, lp: LPARAM) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let c = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0, pt.x, pt.y, hwnd, None);
+        let c = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         c.0

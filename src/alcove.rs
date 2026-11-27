@@ -56,19 +56,6 @@ pub fn home(ui: &mut Ui, full: Rect, modules: &mut [Box<dyn Module>]) {
     // the widgets keep one compact size and stay at the top; only the camera view grows past them
     let r = Rect::new(full.x, full.y, full.w, HOME_H.min(full.h));
     let base = ui.p.alpha;
-    let mirror_on = ui.cfg.modules.is_enabled("mirror");
-    let covered = mirror_on && crate::modules::mirror::showing();
-    // settings gear, top left (the mirror's camera icon sits right beside it)
-    let gear = Rect::new(r.x - 4.0, r.y - 8.0, 22.0, 22.0);
-    let hover = !covered && ui.hovered(gear);
-    if hover {
-        ui.hot = true;
-    }
-    let a = ui.glide(gkey("alcove-gear", 0), if hover { 1.0 } else { 0.0 });
-    ui.p.icon(Icon::Settings, gear, Color::white(0.45 + 0.45 * a));
-    if !covered && ui.clicked(gear) {
-        ui.fx.open_page = Some("settings");
-    }
 
     let brief = crate::modules::weather::brief();
     let unit = if ui.cfg.weather.units == "imperial" { "F" } else { "C" };
@@ -130,6 +117,7 @@ pub fn home(ui: &mut Ui, full: Rect, modules: &mut [Box<dyn Module>]) {
     match &brief {
         Some(b) => {
             b.draw_icon(ui.p, Rect::new(wx, wy, 40.0, 40.0));
+            crate::modules::weather::glass_tick(ui);
             ui.p.text(&temp_txt, Rect::new(wx + 50.0, wy - 2.0, temp_w + 8.0, 44.0), &temp_style);
             ui.p.text(&place, Rect::new(wx, wy + 48.0, place_w + 8.0, 20.0), &place_style);
         }
@@ -151,13 +139,6 @@ pub fn home(ui: &mut Ui, full: Rect, modules: &mut [Box<dyn Module>]) {
     ui.p.alpha = base * stage(2);
     side_stats(ui, r, sx, &rows, lab_w, val_w);
     ui.p.alpha = base;
-
-    // the mirror: a camera icon next to the gear that opens a camera view over the page
-    if mirror_on {
-        if let Some(mi) = modules.iter_mut().find(|m| m.id() == "mirror") {
-            mi.draw_card(ui, full);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +173,7 @@ pub fn rail(ui: &mut Ui, view: Rect, tabs: &[(ModuleId, Icon, String)], page: Mo
 
     // the dots scroll with the window and the white pill glides to the open page
     let fo = ui.glide(gkey("alcove-first", 0), first as f32);
-    let cp = ui.glide(gkey("alcove-pos", 0), cur as f32);
+    let cp = ui.page_spring(gkey("alcove-pos", 0), cur as f32);
     let x = right - 22.0;
     let scrolling = n > MAX_DOTS;
     for (i, tab) in tabs.iter().enumerate() {
@@ -227,8 +208,8 @@ fn stats_layout(ui: &mut Ui, modules: &[Box<dyn Module>]) -> (Vec<(&'static str,
     }
     let battery = inds.iter().find_map(|i| i.battery);
     let rows = vec![
-        ("Processor", crate::modules::stats::cpu_percent().map_or("--".to_string(), |v| v.to_string()), false),
-        ("Memory", crate::modules::stats::ram_percent().map_or("--".to_string(), |v| v.to_string()), false),
+        ("CPU", crate::modules::stats::cpu_percent().map_or("--".to_string(), |v| v.to_string()), false),
+        ("RAM", crate::modules::stats::ram_percent().map_or("--".to_string(), |v| v.to_string()), false),
         match battery {
             Some((level, charging)) => (
                 if charging { "Charging" } else { "Battery" },
@@ -269,7 +250,7 @@ pub fn battery_glyph(ui: &mut Ui, r: Rect, level: f32, charging: bool) {
     // a squircle: nearly as tall as it is wide, with generously rounded corners
     let bw = (r.h * 1.7).min(r.w - 4.0);
     let body = Rect::new(r.x + (r.w - 4.0 - bw) * 0.5, r.y, bw, r.h);
-    let col = crate::app::battery_color(level, charging);
+    let col = Color::white(0.96); // 293: monochrome
     let rad = body.h * 0.36;
     ui.p.fill_rounded(body, rad, Color::white(0.16));
     let inner = body.inset(2.5);
@@ -278,6 +259,105 @@ pub fn battery_glyph(ui: &mut Ui, r: Rect, level: f32, charging: bool) {
     ui.p.fill_rounded(Rect::new(body.right() + 1.5, r.cy() - 3.0, 2.5, 6.0), 1.25, Color::white(0.35));
     if charging {
         ui.p.icon(Icon::Bolt, Rect::centered(body.cx(), body.cy(), body.h * 0.8, body.h * 0.8), Color::black(0.78));
+    }
+}
+
+/// The speaker with up to three curved sound waves (`waves` 0..=3); a negative number draws it crossed out.
+pub fn speaker_glyph(ui: &mut Ui, r: Rect, c: Color, waves: i32) {
+    let s = r.w.min(r.h);
+    let b = r.center_square(s);
+    let key = (152u8, 1, crate::gfx::q(s), 0, 0);
+    let z = crate::gfx::uq(key.2);
+    ui.p.fill_cached(key, b.x, b.y, c, |pb| {
+        pb.rounded_poly(
+            &[
+                (z * 0.06, z * 0.38),
+                (z * 0.28, z * 0.38),
+                (z * 0.54, z * 0.16),
+                (z * 0.54, z * 0.84),
+                (z * 0.28, z * 0.62),
+                (z * 0.06, z * 0.62),
+            ],
+            z * 0.085,
+        );
+    });
+    let w = s * 0.085;
+    if waves < 0 {
+        ui.p.line(b.x + s * 0.68, b.y + s * 0.36, b.x + s * 0.94, b.y + s * 0.64, w, c);
+        ui.p.line(b.x + s * 0.94, b.y + s * 0.36, b.x + s * 0.68, b.y + s * 0.64, w, c);
+        return;
+    }
+    let (cx, cy) = (b.x + s * 0.46, b.cy());
+    for i in 0..waves.min(3) {
+        let rad = s * (0.20 + 0.14 * i as f32);
+        let half = 0.70_f32;
+        let mut prev: Option<(f32, f32)> = None;
+        for k in 0..=8 {
+            let a = -half + 2.0 * half * k as f32 / 8.0;
+            let p = (cx + rad * a.cos(), cy + rad * a.sin());
+            if let Some(q) = prev {
+                ui.p.line(q.0, q.1, p.0, p.1, w, c);
+            }
+            prev = Some(p);
+        }
+    }
+}
+
+/// A solid, single-colour icon for the level popups (volume, brightness); any other icon is the normal glyph.
+pub fn hud_icon(ui: &mut Ui, icon: Icon, r: Rect, c: Color) {
+    let s = r.w.min(r.h);
+    let b = r.center_square(s);
+    match icon {
+        Icon::Volume | Icon::Mute => {
+            let key = (152u8, 1, crate::gfx::q(s), 0, 0);
+            let z = crate::gfx::uq(key.2);
+            ui.p.fill_cached(key, b.x, b.y, c, |pb| {
+                pb.rounded_poly(
+                    &[
+                        (z * 0.06, z * 0.38),
+                        (z * 0.28, z * 0.38),
+                        (z * 0.54, z * 0.16),
+                        (z * 0.54, z * 0.84),
+                        (z * 0.28, z * 0.62),
+                        (z * 0.06, z * 0.62),
+                    ],
+                    z * 0.085,
+                );
+            });
+            if icon == Icon::Mute {
+                let w = s * 0.09;
+                ui.p.line(b.x + s * 0.68, b.y + s * 0.36, b.x + s * 0.94, b.y + s * 0.64, w, c);
+                ui.p.line(b.x + s * 0.94, b.y + s * 0.36, b.x + s * 0.68, b.y + s * 0.64, w, c);
+            } else {
+                for (x, h) in [(0.70, 0.26), (0.84, 0.46)] {
+                    let hh = s * h;
+                    ui.p.fill_rounded(
+                        Rect::new(b.x + s * x - s * 0.045, b.cy() - hh * 0.5, s * 0.09, hh),
+                        s * 0.045,
+                        c,
+                    );
+                }
+            }
+        }
+        Icon::Brightness => {
+            ui.p.fill_circle(b.cx(), b.cy(), s * 0.24, c);
+            for k in 0..8 {
+                let (sn, cs) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                ui.p.line(
+                    b.cx() + cs * s * 0.38,
+                    b.cy() + sn * s * 0.38,
+                    b.cx() + cs * s * 0.49,
+                    b.cy() + sn * s * 0.49,
+                    s * 0.09,
+                    c,
+                );
+            }
+        }
+        _ => {
+            if !crate::gfx::icons::rounded(&mut ui.p, icon, r, c) {
+                ui.p.icon(icon, r, c);
+            }
+        }
     }
 }
 
@@ -292,41 +372,57 @@ pub fn signal_bars(ui: &mut Ui, r: Rect, bars: u8, color: Color) {
     }
 }
 
-/// The strip at the top of the network pages: a round icon, what is going on, a refresh
-/// button and the on/off switch. Returns (refresh pressed, switch pressed).
+/// The top row of the Wi-Fi and Bluetooth pages, built like every other page's title row: the round
+/// badge and the name, what is going on in dim text beside them, then a refresh button and the on/off
+/// switch on the right. Returns (refresh pressed, switch pressed, the room the dim text has).
 #[allow(clippy::too_many_arguments)]
-pub fn status_tile(
+pub fn net_head(
     ui: &mut Ui,
     r: Rect,
     icon: Icon,
     tint: Color,
+    name: &str,
     text: &str,
     text_color: Color,
     on: Option<bool>,
     spinning: bool,
-) -> (bool, bool) {
-    tile(ui, r, r.h * 0.5, false);
-    let d = r.h - 14.0;
-    let c = Rect::new(r.x + 7.0, r.y + 7.0, d, d);
-    ui.p.icon(icon, c.inset(d * 0.2), tint);
-    let mut right = r.right() - 12.0;
+) -> (bool, bool, Rect) {
+    title(ui, r, icon, tint, name, "");
+    let mut right = r.right();
     let mut toggled = false;
     if let Some(v) = on {
         let sw = Rect::new(right - 44.0, r.y, 44.0, r.h);
         toggled = crate::modules::widgets::switch(ui, sw, v, tint);
-        right = sw.x - 8.0;
+        right = sw.x - 6.0;
     }
     if spinning {
         ui.animate_slow();
     }
-    let rb = Rect::new(right - 30.0, r.cy() - 15.0, 30.0, 30.0);
+    let rb = Rect::new(right - 28.0, r.cy() - 14.0, 28.0, 28.0);
     let refresh = round_button(ui, rb, Icon::Refresh, false);
-    ui.p.text(
-        text,
-        Rect::new(c.right() + 12.0, r.y, (rb.x - c.right() - 20.0).max(0.0), r.h),
-        &TextStyle::new(15.0, text_color).semibold(),
-    );
-    (refresh, toggled)
+    let x = r.x + title_w(ui, r, name);
+    let note = Rect::new(x, r.y, (rb.x - x - 10.0).max(0.0), r.h);
+    ui.p.text(text, note, &TextStyle::new(13.0, text_color).medium());
+    (refresh, toggled, note)
+}
+
+/// One network or device as a tall card in the sideways row (like the downloads and clipboard cards).
+/// The connected one is lit a little brighter.
+pub fn net_card(ui: &mut Ui, c: Rect, hover: bool, lit: bool) {
+    ROW.with(|r| r.borrow_mut().1.push(c));
+    let base = if lit { 0.16 } else { 0.07 };
+    ui.p.fill_rounded(c, 24.0, Color::white(base + if hover { 0.05 } else { 0.0 }));
+}
+
+/// The round badge behind a card's icon: a white disc when connected, the quiet page badge otherwise.
+pub fn net_badge(ui: &mut Ui, c: Rect, lit: bool, key: usize) {
+    if lit {
+        ui.p.fill_circle(c.cx(), c.cy(), c.w.min(c.h) * 0.5, Color::white(0.94));
+    } else if crate::ui::mono_icons() {
+        icon_chip(ui, c, key);
+    } else {
+        ui.p.fill_circle(c.cx(), c.cy(), c.w.min(c.h) * 0.5, Color::white(0.08));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,9 +479,14 @@ pub fn peek_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     match &pk.image {
         Some(img) => ui.p.image(img, tile_r, 15.0, 1.0),
         None => {
-            // just the icon on the plain black (on a little glass disc in the monochrome look)
-            icon_chip(ui, tile_r.inset(1.0), 1);
-            ui.p.icon(pk.icon, tile_r.inset(5.0), pk.accent.lerp(Color::white(1.0), 0.15));
+            if pk.icon == Icon::Headphones {
+                // sound going to headphones: the AirPods, not a tinted headphones icon
+                crate::app::airpods_art(ui, tile_r, 1.0);
+            } else {
+                // just the icon on the plain black (on a little glass disc in the monochrome look)
+                icon_chip(ui, tile_r.inset(1.0), 1);
+                hud_icon(ui, pk.icon, tile_r.inset(5.0), pk.accent.lerp(Color::white(1.0), 0.15));
+            }
         }
     }
 
@@ -436,6 +537,11 @@ pub fn peek_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     }
 }
 
+/// Where the little "Read" circle sits in a notification popup (`inner` is the popup's content box).
+pub fn notify_read_rect(inner: Rect) -> Rect {
+    Rect::centered(inner.right() - 23.0, inner.cy(), 46.0, 46.0)
+}
+
 fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     use crate::modules::Trailing;
     // avatar: a round tile with the sender's first letter and a small app badge
@@ -448,12 +554,19 @@ fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     ui.p.fill_circle(bx, by, 10.5, Color::white(0.95));
     ui.p.icon(pk.icon, Rect::centered(bx, by, 13.0, 13.0), palette::INK);
 
-    // the unread count as a red badge on the right
+    // under the pointer a little round "Read" drops in (it puts the popup away; the notice stays in the list)
+    let hov = ui.hovered(inner.expand(10.0));
+    let pop = ui.spring(crate::ui::rect_key(inner, "notify-read"), if hov { 1.0 } else { 0.0 }, 0.3, 1.0);
+
+    // the unread count as a red badge on the right (it steps aside for the circle)
     let mut right = inner.right();
     if let Trailing::Text(count, color) = &pk.trailing {
+        let a0 = ui.p.alpha;
+        ui.p.alpha = a0 * (1.0 - pop.clamp(0.0, 1.0));
         let c = Rect::centered(right - 12.0, inner.cy() - 14.0, 24.0, 24.0);
         ui.p.fill_circle(c.cx(), c.cy(), 12.0, *color);
         ui.p.text(count, c, &TextStyle::new(13.0, Color::white(1.0)).semibold().center());
+        ui.p.alpha = a0;
         right -= 34.0;
     }
 
@@ -464,6 +577,25 @@ fn notify_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     ui.p.text(&pk.title, Rect::new(tx, top, tw, 24.0), &TextStyle::new(16.0, Color::white(1.0)).semibold());
     ui.p.text(&pk.subtitle, Rect::new(tx, top + 25.0, tw, 38.0), &TextStyle::new(13.5, palette::TEXT_DIM).wrap().top());
     ui.p.pop_clip();
+
+    if pop > 0.02 {
+        let rr = notify_read_rect(inner);
+        let (cx, cy) = (rr.cx(), rr.cy() - 12.0 * (1.0 - pop));
+        let over = ui.hovered(rr);
+        let a0 = ui.p.alpha;
+        ui.p.alpha = a0 * pop.clamp(0.0, 1.0);
+        let prev = ui.p.push_scale(pop.max(0.0), cx, cy);
+        ui.p.text(
+            "Read",
+            Rect::centered(cx, cy, 56.0, 24.0),
+            &TextStyle::new(14.0, Color::white(if over { 1.0 } else { 0.78 })).semibold().center(),
+        );
+        ui.p.pop_local(prev);
+        ui.p.alpha = a0;
+        if pop < 0.999 || over {
+            ui.animate();
+        }
+    }
 }
 
 fn conn_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
@@ -471,7 +603,7 @@ fn conn_content(ui: &mut Ui, inner: Rect, pk: &crate::modules::Peek) {
     // a plain icon, a small caption and the name in bold
     let cy = inner.cy();
     let ic = Rect::centered(inner.x + 14.0, cy, 26.0, 26.0);
-    ui.p.icon(pk.icon, ic, Color::white(0.92));
+    hud_icon(ui, pk.icon, ic, Color::white(0.92));
     let (caption, name) = if pk.key == Some("devices") {
         (pk.title.clone(), pk.subtitle.clone())
     } else {
@@ -546,7 +678,10 @@ fn chip_body(ui: &mut Ui, c: Rect, radius: f32, h: f32, k: f32) {
     let sweeps: [f32; 4] = [1.2, 0.9, 0.6, 0.3];
     let r = (radius - 0.5).max(1.0);
     let quarter = std::f32::consts::FRAC_PI_4;
-    let corners = [(c.right() - radius, c.y + radius, quarter), (c.x + radius, c.bottom() - radius, quarter + std::f32::consts::PI)];
+    let corners = [
+        (c.right() - radius, c.y + radius, quarter),
+        (c.x + radius, c.bottom() - radius, quarter + std::f32::consts::PI),
+    ];
     for (cx, cy, mid) in corners {
         for sw in sweeps {
             ui.p.arc_cached(cx, cy, r, mid - sw * 0.5, sw, 1.3, Color::white(peak));
@@ -557,7 +692,7 @@ fn chip_body(ui: &mut Ui, c: Rect, radius: f32, h: f32, k: f32) {
 /// A Wi-Fi / Bluetooth style tab. The chosen one is a soft fill with white text (no ring or
 /// highlights); the others are plain, dim text on the notch itself. Without monochrome icons it is the
 /// ordinary white-when-chosen `chip`.
-pub fn tab_chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool) -> bool {
+pub fn tab_chip_over(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool, slid: bool) -> bool {
     if !crate::ui::mono_icons() {
         return chip(ui, r, label, icon, on);
     }
@@ -567,7 +702,8 @@ pub fn tab_chip(ui: &mut Ui, r: Rect, label: &str, icon: Option<Icon>, on: bool)
     if a < 0.99 {
         ui.p.fill_rounded(rr, rr.h * 0.5, Color::white(0.05 * h * (1.0 - a)));
     }
-    if a > 0.01 {
+    // `slid`: the caller draws one pill that slides to the chosen chip, so no fill here
+    if a > 0.01 && !slid {
         ui.p.fill_rounded(rr, rr.h * 0.5, Color::white((0.10 + 0.04 * h) * a));
     }
     ui.glow(rr, rr.h * 0.5);
@@ -659,6 +795,11 @@ pub fn meter(ui: &mut Ui, r: Rect, frac: f32, color: Color) {
 /// Sideways scrolling for a row of cards: the wheel over `area` moves it (only when there is
 /// something to scroll, so the wheel otherwise still turns the page). Returns the offset.
 pub fn scroll_x(ui: &mut Ui, area: Rect, content_w: f32, tag: &str) -> f32 {
+    ROW.with(|r| {
+        let mut r = r.borrow_mut();
+        r.0 = area;
+        r.1.clear();
+    });
     let key = gkey(tag, 0);
     let max = (content_w - area.w).max(0.0);
     let mut target = SCROLL.with(|s| s.borrow().get(&key).copied().unwrap_or(0.0)).clamp(0.0, max);
@@ -774,4 +915,35 @@ pub fn file_badge(ui: &mut Ui, r: Rect, label: &str) {
         _ => 0.235,
     };
     ui.p.text(label, r, &TextStyle::new(r.w.min(r.h) * k, Color::white(0.94)).semibold().center());
+}
+
+thread_local! {
+    /// The sideways row being drawn: its visible area and the cards put in it this frame.
+    static ROW: RefCell<(Rect, Vec<Rect>)> = RefCell::new((Rect::new(0.0, 0.0, 0.0, 0.0), Vec::new()));
+}
+
+/// Dims the part of a card that is cut off at either end of its sideways row: only the cards that
+/// run out of view fade, and the nearer a bit of one is to the edge the dimmer it is. Call it after
+/// the cards, inside the row's clip.
+pub fn fade_cut_cards(ui: &mut Ui) {
+    let (area, cards) = ROW.with(|r| {
+        let r = r.borrow();
+        (r.0, r.1.clone())
+    });
+    let fw = 78.0_f32.min(area.w * 0.3);
+    let black = Color::rgba(0.0, 0.0, 0.0, 1.0);
+    for c in cards {
+        if c.right() > area.right() + 0.5 && c.x < area.right() {
+            let z0 = area.right() - fw;
+            let x0 = c.x.max(z0);
+            let pts = [(x0, c.y), (area.right(), c.y), (area.right(), c.bottom()), (x0, c.bottom())];
+            ui.p.fill_gradient_poly(&pts, &[(0.0, black.with_a(0.0)), (1.0, black.with_a(0.92))], z0, area.right());
+        }
+        if c.x < area.x - 0.5 && c.right() > area.x {
+            let z1 = area.x + fw;
+            let x1 = c.right().min(z1);
+            let pts = [(area.x, c.y), (x1, c.y), (x1, c.bottom()), (area.x, c.bottom())];
+            ui.p.fill_gradient_poly(&pts, &[(0.0, black.with_a(0.92)), (1.0, black.with_a(0.0))], area.x, z1);
+        }
+    }
 }

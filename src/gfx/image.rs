@@ -38,6 +38,17 @@ impl ImageData {
     }
 }
 
+static FOLDER: std::sync::OnceLock<ImageData> = std::sync::OnceLock::new();
+
+/// The blue folder that every look of the launcher shows for a folder.
+pub fn folder_icon() -> Option<&'static ImageData> {
+    if let Some(f) = FOLDER.get() {
+        return Some(f);
+    }
+    let img = decode(include_bytes!("../assets/folder.png"), 256)?;
+    Some(FOLDER.get_or_init(|| img))
+}
+
 /// Decode any WIC-supported image (PNG, JPEG, BMP, GIF, WebP with codec...)
 /// and downscale so the longest side is at most `max_side`.
 /// COM must be initialised on the calling thread.

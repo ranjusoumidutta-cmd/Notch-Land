@@ -14,26 +14,30 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICBitmapSource, IWICImagingFactory};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ,
 };
-use windows::Win32::Foundation::WIN32_ERROR;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE};
-use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
-    GetWindowThreadProcessId, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW,
-    FindWindowExW, SetWindowPos, HWND_MESSAGE, HICON, HWND_BROADCAST, HWND_TOPMOST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_COPYDATA,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
+    GetClassNameW, GetCursorPos, GetWindowThreadProcessId, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SendMessageTimeoutW, SendNotifyMessageW, SetWindowPos, HICON, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_COPYDATA, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowTextLengthW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 use windows::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
@@ -617,8 +621,10 @@ impl TrayList {
         if self.until.is_some_and(|t| now >= t) {
             stop_listening();
             self.until = None;
-            let hooked: Vec<String> =
-                ICONS.lock().map(|a| a.iter().map(|e| exe_name(e.hwnd).to_ascii_lowercase()).collect()).unwrap_or_default();
+            let hooked: Vec<String> = ICONS
+                .lock()
+                .map(|a| a.iter().map(|e| exe_name(e.hwnd).to_ascii_lowercase()).collect())
+                .unwrap_or_default();
             if let Ok(mut f) = FALLBACK.lock() {
                 f.retain(|x| !hooked.contains(&x.name));
                 crate::log!("tray: {} icons announced, {} more from the list of Windows", hooked.len(), f.len());
@@ -643,7 +649,11 @@ impl TrayList {
         if self.last_prune.elapsed() > Duration::from_secs(2) {
             self.last_prune = Instant::now();
             if let Ok(mut f) = FALLBACK.lock() {
-                f.retain(|x| x.pids.iter().any(|&pid| unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map(|h| CloseHandle(h)).is_ok() }));
+                f.retain(|x| {
+                    x.pids.iter().any(|&pid| unsafe {
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map(|h| CloseHandle(h)).is_ok()
+                    })
+                });
             }
             if let Ok(mut all) = ICONS.lock() {
                 all.retain(|e| unsafe { GetWindowThreadProcessId(HWND(e.hwnd as *mut _), None) != 0 });
@@ -654,10 +664,12 @@ impl TrayList {
             .lock()
             .map(|a| {
                 a.iter()
-                    .filter(|e| !e.hidden && e.img.is_some() && {
-                        let mut pid = 0u32;
-                        unsafe { GetWindowThreadProcessId(HWND(e.hwnd as *mut _), Some(&mut pid)) };
-                        pid != 0 && pid != me
+                    .filter(|e| {
+                        !e.hidden && e.img.is_some() && {
+                            let mut pid = 0u32;
+                            unsafe { GetWindowThreadProcessId(HWND(e.hwnd as *mut _), Some(&mut pid)) };
+                            pid != 0 && pid != me
+                        }
                     })
                     .cloned()
                     .collect()
@@ -680,13 +692,22 @@ impl TrayList {
         let mut hits: Vec<Rect> = Vec::new();
         let mut fb_hits: Vec<(Rect, usize)> = Vec::new();
         if all.is_empty() {
-            ui.empty_state(area, Icon::Grid, if scanning { "Looking for tray icons..." } else { "No tray icons found" });
+            ui.empty_state(
+                area,
+                Icon::Grid,
+                if scanning { "Looking for tray icons..." } else { "No tray icons found" },
+            );
         } else {
             let used = all.len().min(cols);
             let x0 = area.x + (area.w - (used as f32 * (TILE + GAP) - GAP)) * 0.5;
             ui.p.push_clip(area);
             for (k, t) in all.iter().enumerate() {
-                let tile = Rect::new(x0 + (k % cols) as f32 * (TILE + GAP), area.y + (k / cols) as f32 * (TILE + GAP) - self.off, TILE, TILE);
+                let tile = Rect::new(
+                    x0 + (k % cols) as f32 * (TILE + GAP),
+                    area.y + (k / cols) as f32 * (TILE + GAP) - self.off,
+                    TILE,
+                    TILE,
+                );
                 if tile.bottom() < area.y || tile.y > area.bottom() {
                     continue;
                 }
@@ -745,7 +766,11 @@ impl TrayList {
             (None, false) if all.is_empty() => "Tray".to_string(),
             (None, false) => format!("{} tray icons: click to open, right-click for the menu", all.len()),
         };
-        ui.p.text(&text, Rect::new(head.x + 28.0, head.y, (rb.x - head.x - 36.0).max(0.0), head.h), &TextStyle::new(13.0, palette::TEXT).medium());
+        ui.p.text(
+            &text,
+            Rect::new(head.x + 28.0, head.y, (rb.x - head.x - 36.0).max(0.0), head.h),
+            &TextStyle::new(13.0, palette::TEXT).medium(),
+        );
         if ui.icon_button(rb, Icon::Refresh, ButtonStyle::default().scale(0.6).fg(palette::TEXT_DIM)) {
             self.rescan();
         }

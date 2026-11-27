@@ -8,27 +8,39 @@ mod app;
 mod bloom;
 mod bus;
 mod claude;
+mod clipbar;
 mod cliphist;
 mod config;
+mod corners;
+mod desk;
 mod dock;
+mod genie;
 mod gfx;
+mod glasscap;
+mod haptic;
 mod host;
 mod hotkeys;
 mod ipc;
 mod launcher;
 mod lowkeys;
+mod menubar;
+mod mission;
 mod modules;
 mod pacer;
+mod pods3d;
 mod procs;
 mod radial;
 mod refract;
+mod remind;
 mod settings_win;
+mod snip;
 mod switcher;
-mod tuna;
 mod sys;
 mod taskbar;
+mod toasts;
 mod touchpad;
 mod tray;
+mod tuna;
 mod ui;
 mod updater;
 mod util;
@@ -107,6 +119,8 @@ fn run(cfg: config::Config, args: Vec<String>) -> windows::core::Result<()> {
         window::with_app(|a| a.on_ipc(args));
     }
     window::run_message_loop();
+    // Windows' own minimize animation back as it was
+    genie::shutdown();
     window::APP.with(|a| drop(a.borrow_mut().take()));
     Ok(())
 }

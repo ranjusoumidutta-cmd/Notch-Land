@@ -81,6 +81,8 @@ const FINGERS: u32 = 3;
 /// How far (share of the pad's width) the fingers must go for one step, and to decide the direction.
 const STEP: f32 = 0.07;
 const DECIDE: f32 = 0.03;
+/// How far up (share of the pad's height) three fingers go to open Mission Control.
+const UP: f32 = 0.10;
 
 /// What one raw input message turned out to be.
 pub struct Out {
@@ -90,6 +92,8 @@ pub struct Out {
     pub steps: i32,
     /// The fingers were lifted after the switcher was moved: choose.
     pub end: bool,
+    /// Three fingers went up the pad: Mission Control.
+    pub up: bool,
 }
 
 struct Dev {
@@ -112,10 +116,21 @@ struct Pad {
     sy: f32,
     last_x: f32,
     moved: bool,
+    /// This swipe already opened Mission Control.
+    fired: bool,
 }
 
-static PAD: Mutex<Pad> =
-    Mutex::new(Pad { dev: None, buf: Vec::new(), active: false, mode: 0, sx: 0.0, sy: 0.0, last_x: 0.0, moved: false });
+static PAD: Mutex<Pad> = Mutex::new(Pad {
+    dev: None,
+    buf: Vec::new(),
+    active: false,
+    mode: 0,
+    sx: 0.0,
+    sy: 0.0,
+    last_x: 0.0,
+    moved: false,
+    fired: false,
+});
 
 /// Ask Windows for the touchpad reports, also while this window is not in front.
 pub fn register(hwnd: isize) -> bool {
@@ -247,9 +262,15 @@ impl Pad {
             self.sy = y;
             self.last_x = x;
             self.moved = false;
+            self.fired = false;
             return;
         }
         if self.mode == 2 {
+            // the fingers climbing the pad (its Y grows downwards)
+            if !self.fired && (self.sy - y) / ys > UP {
+                self.fired = true;
+                out.up = true;
+            }
             return;
         }
         if self.mode == 0 {
@@ -281,7 +302,7 @@ impl Pad {
 
 /// Look at a WM_INPUT message (`lp` is its LPARAM). Touchpad reports are used up here (`hid` is set).
 pub fn feed(lp: isize) -> Out {
-    let mut out = Out { hid: false, steps: 0, end: false };
+    let mut out = Out { hid: false, steps: 0, end: false, up: false };
     let mut hdr = RawHdr { kind: 0, size: 0, device: 0, wparam: 0 };
     let mut hs = size_of::<RawHdr>() as u32;
     let n = unsafe {

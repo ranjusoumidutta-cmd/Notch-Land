@@ -17,12 +17,22 @@ pub struct Spring {
     eps: f32,
     /// A target that will be applied once `delay` has elapsed.
     pending: Option<(f32, f32)>,
+    /// The spring settings that come with the delayed target.
+    pending_p: Option<(f32, f32)>,
 }
 
 impl Spring {
     pub fn new(value: f32, response: f32, damping_ratio: f32) -> Self {
-        let mut s =
-            Self { value, velocity: 0.0, target: value, stiffness: 0.0, damping: 0.0, eps: 0.02, pending: None };
+        let mut s = Self {
+            value,
+            velocity: 0.0,
+            target: value,
+            stiffness: 0.0,
+            damping: 0.0,
+            eps: 0.02,
+            pending: None,
+            pending_p: None,
+        };
         s.set_params(response, damping_ratio);
         s
     }
@@ -43,6 +53,7 @@ impl Spring {
 
     pub fn set_target(&mut self, t: f32) {
         self.pending = None;
+        self.pending_p = None;
         self.target = t;
     }
 
@@ -57,11 +68,25 @@ impl Spring {
         }
     }
 
+    /// Like `set_target_delayed`, and the spring takes these settings at the moment the target is applied.
+    pub fn set_target_delayed_with(&mut self, t: f32, delay: f32, response: f32, damping_ratio: f32) {
+        if delay <= 0.0 {
+            self.set_params(response, damping_ratio);
+            self.set_target(t);
+        } else {
+            self.set_target_delayed(t, delay);
+            if self.pending.map(|p| p.0) == Some(t) {
+                self.pending_p = Some((response, damping_ratio));
+            }
+        }
+    }
+
     pub fn snap(&mut self, v: f32) {
         self.value = v;
         self.target = v;
         self.velocity = 0.0;
         self.pending = None;
+        self.pending_p = None;
     }
 
     /// Advance the simulation. Returns true while still moving.
@@ -72,6 +97,9 @@ impl Spring {
             if d <= 0.0 {
                 self.target = t;
                 self.pending = None;
+                if let Some((r, z)) = self.pending_p.take() {
+                    self.set_params(r, z);
+                }
             } else {
                 self.pending = Some((t, d));
             }
@@ -133,4 +161,23 @@ mod tests {
         s.step(0.06);
         assert_eq!(s.target, 1.0);
     }
+}
+
+/// How far a spring that starts one unit away from its mark still has to go `t` seconds later: 1 at
+/// the start, 0 once it has settled, a little below 0 while it runs past the mark. `damping` is the
+/// damping ratio (1.0 = no overshoot, lower = bouncier).
+pub fn settle(t: f32, damping: f32) -> f32 {
+    let t = t.max(0.0);
+    let w = std::f32::consts::TAU / 0.34;
+    let z = damping.clamp(0.2, 1.0);
+    if z >= 0.999 {
+        return (1.0 + w * t) * (-w * t).exp();
+    }
+    let wd = w * (1.0 - z * z).sqrt();
+    (-z * w * t).exp() * ((wd * t).cos() + (z * w / wd) * (wd * t).sin())
+}
+
+/// The damping ratio for the Page spring setting (0 = no overshoot, 1 = quite bouncy).
+pub fn spring_damping(strength: f32) -> f32 {
+    (1.0 - 0.95 * strength.clamp(0.0, 1.0)).max(0.2)
 }

@@ -723,5 +723,6 @@ pub fn data(icon: Icon) -> &'static [f32] {
         Icon::Grid => D_GRID,
         Icon::Cpu => D_CPU,
         Icon::Ram => D_RAM,
+        Icon::CapsLock => D_KEYBOARD,
     }
 }

@@ -30,6 +30,9 @@ const MAX_KEPT: usize = 30;
 const ROW_H: f32 = 46.0;
 const HEADER_H: f32 = 34.0;
 const LIST_H: f32 = 4.0 * ROW_H;
+/// Clear: how long one row takes to go into the notch, and the delay between rows.
+const CLEAR_SECS: f32 = 0.42;
+const CLEAR_STAGGER: f32 = 0.05;
 
 #[derive(Clone, Debug)]
 struct Note {
@@ -50,11 +53,20 @@ pub struct Notifications {
     status: String,
     allowed: bool,
     scroll: f32,
+    /// When the Clear animation started (Alcove).
+    clearing: Option<std::time::Instant>,
 }
 
 impl Notifications {
     pub fn new() -> Self {
-        Self { quit: None, items: Vec::new(), status: "Checking access…".into(), allowed: false, scroll: 0.0 }
+        Self {
+            quit: None,
+            items: Vec::new(),
+            status: "Checking access…".into(),
+            allowed: false,
+            scroll: 0.0,
+            clearing: None,
+        }
     }
 }
 
@@ -116,6 +128,10 @@ impl Module for Notifications {
 
     fn has_page(&self) -> bool {
         true
+    }
+
+    fn page_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     fn page_height(&self, _w: f32) -> f32 {
@@ -184,7 +200,19 @@ impl Notifications {
         let (head, body) = r.split_top(32.0, 8.0);
         let note = if self.items.is_empty() { String::new() } else { format!("{}", self.items.len()) };
         crate::alcove::title(ui, head, Icon::Bell, palette::ORANGE, "Notifications", &note);
-        if !self.items.is_empty() {
+        // Clear: every row is drawn into the notch, one after the other, then the list is emptied
+        let sweep = self.clearing.map(|t0| ui.now.saturating_duration_since(t0).as_secs_f32());
+        if let Some(el) = sweep {
+            if el > CLEAR_SECS + CLEAR_STAGGER * 8.0 {
+                self.items.clear();
+                self.clearing = None;
+                self.scroll = 0.0;
+                ui.animate();
+                return;
+            }
+            ui.animate();
+        }
+        if !self.items.is_empty() && sweep.is_none() {
             let cw = crate::alcove::chip_w(ui, "Clear", Some(Icon::Trash));
             if crate::alcove::chip(
                 ui,
@@ -193,7 +221,8 @@ impl Notifications {
                 Some(Icon::Trash),
                 false,
             ) {
-                self.items.clear();
+                self.clearing = Some(ui.now);
+                ui.animate();
                 return;
             }
         }
@@ -213,12 +242,25 @@ impl Notifications {
         let pitch = 66.0;
         scroll(ui, body, &mut self.scroll, self.items.len() as f32 * pitch);
         ui.p.push_clip(body);
+        // the notch is just above the page: that is where the rows go
+        let (nx, ny) = (body.cx(), body.y - 30.0);
         for (i, n) in self.items.iter().enumerate() {
             let row = Rect::new(body.x, body.y + i as f32 * pitch - self.scroll, body.w, pitch - 8.0);
             if row.bottom() < body.y || row.y > body.bottom() {
                 continue;
             }
-            let hover = ui.hovered(row) && ui.hovered(body);
+            let base = ui.p.alpha;
+            let mut saved = None;
+            if let Some(el) = sweep {
+                let u = ((el - i.min(8) as f32 * CLEAR_STAGGER) / CLEAR_SECS).clamp(0.0, 1.0);
+                if u > 0.0 {
+                    // slow to start, then pulled in: smaller and smaller toward the notch, fading at the end
+                    let e = u * u;
+                    saved = Some(ui.p.push_scale(1.0 - e, nx, ny));
+                    ui.p.alpha = base * (1.0 - crate::anim::smoothstep(0.6, 1.0, u));
+                }
+            }
+            let hover = sweep.is_none() && ui.hovered(row) && ui.hovered(body);
             if hover {
                 ui.p.fill_rounded(row, 22.0, Color::white(0.08));
             }
@@ -231,8 +273,12 @@ impl Notifications {
             let tx = av.right() + 14.0;
             let tw = (row.right() - tx - 16.0).max(0.0);
             ui.p.text(who, Rect::new(tx, row.y + 6.0, tw, 22.0), &TextStyle::new(15.0, Color::white(1.0)).semibold());
-            let sub = if n.title.is_empty() { n.body.clone() } else { format!("{} · {}", n.app, n.body) };
+            let sub = if n.title.is_empty() { n.body.clone() } else { format!("{} \u{b7} {}", n.app, n.body) };
             ui.p.text(&sub, Rect::new(tx, row.y + 29.0, tw, 20.0), &TextStyle::new(13.0, palette::TEXT_DIM));
+            if let Some(prev) = saved {
+                ui.p.pop_local(prev);
+            }
+            ui.p.alpha = base;
         }
         ui.p.pop_clip();
     }

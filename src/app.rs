@@ -29,6 +29,8 @@ use windows::Win32::UI::Shell::{
 };
 const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The liquid glass look uses Windows' live blur only: no copy of the screen, no bending glass edge.
+const NOTCH_LIVE_ONLY: bool = true;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::anim::{lerp, smoothstep, Spring};
@@ -43,9 +45,11 @@ use crate::modules::{
 use crate::pacer::Pacer;
 use crate::sys::dragdrop::{self, DropEvent};
 use crate::tray::{self, MenuState, Tray};
-use crate::ui::{gkey, ButtonStyle, Input, Ui};
+use crate::ui::{gkey, Input, Ui};
 use crate::util::{palette, Color, Rect, SendHwnd};
-use crate::window::{WM_APP_BUS, WM_APP_DRAG, WM_APP_FOREGROUND, WM_APP_FRAME, WM_APP_GLASS, WM_APP_TRAY};
+use crate::window::{
+    WM_APP_BUS, WM_APP_DRAG, WM_APP_FOREGROUND, WM_APP_FRAME, WM_APP_GLASS, WM_APP_REMIND, WM_APP_TRAY,
+};
 use crate::{ipc, log, sys};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
@@ -106,6 +110,8 @@ const MARGIN: f32 = 48.0;
 const WIN_H: f32 = 600.0;
 const HOME: ModuleId = "home";
 const TIMER_WAKE: usize = 1;
+/// Puts the notch back on top of other topmost windows now and then.
+const TIMER_TOP: usize = 0x7A12;
 const HOME_HEIGHT: f32 = 176.0;
 /// With four tiles in the right column the home page grows a little.
 const HOME_HEIGHT_TALL: f32 = 200.0;
@@ -204,7 +210,9 @@ fn bubble_curve(t: f32) -> Option<(f32, f32, f32, f32)> {
 fn small_bubble(p: &Peek) -> bool {
     match p.key {
         Some("osd-mic") => true,
-        Some("locks") => matches!(&p.trailing, Trailing::Level { text: Some(t), .. } if t.starts_with("Caps")),
+        Some("locks") => {
+            matches!(&p.trailing, Trailing::Level { text: Some(t), .. } if t.starts_with("Caps"))
+        }
         _ => false,
     }
 }
@@ -240,7 +248,8 @@ fn page_share(id: ModuleId) -> f32 {
         "control" | "shelf" => 0.76,
         "media" | "stats" | "weather" | "mixer" => 0.78,
         "calendar" | "ports" | "voice" | "ai" => 0.84,
-        "gemini" | "alcove-launcher" => 0.86,
+        "gemini" => 0.86,
+        "alcove-launcher" => 1.0,
         "home" => 0.80,
         _ => 1.0,
     }
@@ -252,7 +261,13 @@ fn page_width_of(cfg: &Config, id: ModuleId) -> f32 {
     if !crate::ui::look_alcove() {
         return max;
     }
-    (max * page_share(id)).max(420.0_f32.min(max))
+    let w = (max * page_share(id)).max(420.0_f32.min(max));
+    // the media page grows to make room for the lyrics beside the player
+    if id == "media" && modules::media::lyrics_open() {
+        (w + 270.0).min(max * 1.35)
+    } else {
+        w
+    }
 }
 
 /// The height a page wants under the header, for the given content width.
@@ -343,7 +358,7 @@ const PAGE_NEW_S: [(f32, f32); 11] = [
 const PAGE_T: f32 = 1.7;
 const PAGE_SECS: f32 = 0.37 * PAGE_T;
 /// How much faster the close plays than the reference (curve time = real time / this).
-const CLOSE_T: f32 = 0.8;
+const CLOSE_T: f32 = 0.45;
 // the open notch's content appearing (after the body has grown) ...
 const IN_A: [(f32, f32); 5] = [(0.0, 0.0), (0.033, 0.44), (0.067, 0.78), (0.1, 0.92), (0.133, 1.0)];
 const IN_S: [(f32, f32); 10] = [
@@ -359,11 +374,54 @@ const IN_S: [(f32, f32); 10] = [
     (0.3, 0.0),
 ];
 const IN_END: f32 = 0.3;
-const OPEN_DELAY: f32 = 0.08;
+const OPEN_DELAY: f32 = 0.18;
 /// How much faster the content comes in than the reference (curve time = real time / this).
-const IN_T: f32 = 0.75;
+const IN_T: f32 = 1.4;
 /// The body grows this much quicker when the notch opens (a spring response factor; smaller is faster).
 const OPEN_SPEED: f32 = 0.75;
+// The opening, timed frame by frame from a reference recording: the closed notch squeezes a little
+// (anticipation), then bursts open and settles with a small overshoot, and the content clears from a blur.
+/// How long the squeeze lasts (seconds at speed 1).
+const OPEN_ANTI: f32 = 0.13;
+/// How far the closed notch squeezes (share of its width and height).
+const ANTI_W: f32 = 0.78;
+const ANTI_H: f32 = 0.80;
+/// The burst: spring response (seconds) and damping of the width and of the height (height overshoots more).
+const OPEN_W_RESP: f32 = 0.33;
+const OPEN_W_DAMP: f32 = 0.70;
+const OPEN_H_RESP: f32 = 0.38;
+const OPEN_H_DAMP: f32 = 0.57;
+/// The widgets follow the notch a beat later (seconds), start a little small and overshoot a little too.
+const CONTENT_LAG: f32 = 0.10;
+const CONTENT_FROM: f32 = 0.84;
+const CONTENT_RESP: f32 = 0.38;
+const CONTENT_DAMP: f32 = 0.45;
+
+/// The size of the opening content `t` seconds after it starts: an underdamped spring from CONTENT_FROM to 1.
+fn content_scale(t: f32) -> f32 {
+    if t <= 0.0 {
+        return CONTENT_FROM;
+    }
+    let w = std::f32::consts::TAU / CONTENT_RESP;
+    let z = CONTENT_DAMP;
+    let wd = w * (1.0 - z * z).sqrt();
+    let p = 1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin());
+    CONTENT_FROM + (1.0 - CONTENT_FROM) * p
+}
+/// Width of the icon-only pills (caps lock, microphone, USB drive).
+const STATUS_W: f32 = 190.0;
+/// Switching modules: the new page grows in from a little small and overshoots very slightly.
+fn page_scale(t: f32) -> f32 {
+    const FROM: f32 = 0.94;
+    if t <= 0.0 {
+        return FROM;
+    }
+    let w = std::f32::consts::TAU / 0.34;
+    let z = 0.42_f32;
+    let wd = w * (1.0 - z * z).sqrt();
+    let q = 1.0 - (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin());
+    FROM + (1.0 - FROM) * q
+}
 // ... and going: it blurs for a long moment, vanishes, and only then does the body snap small
 const OUT_A: [(f32, f32); 11] = [
     (0.0, 1.0),
@@ -394,14 +452,15 @@ const OUT_S: [(f32, f32); 12] = [
 ];
 const OUT_END: f32 = 0.83;
 /// When the body starts to shrink after the open notch is told to close.
-const OUT_BODY: f32 = 0.57;
+const OUT_BODY: f32 = 0.16;
 /// Content that comes back after a close (the media in the notch) waits for the body to be small.
-const RETURN_AFTER_CLOSE: f32 = 0.78;
+const RETURN_AFTER_CLOSE: f32 = 0.6;
 // peeks and the compact media content: the same idea, smaller and quicker
 const PIN_A: [(f32, f32); 3] = [(0.0, 0.0), (0.04, 0.5), (0.1, 1.0)];
-const PIN_S: [(f32, f32); 7] = [(0.0, 8.0), (0.04, 8.0), (0.08, 5.0), (0.12, 3.0), (0.16, 1.5), (0.22, 0.5), (0.26, 0.0)];
+const PIN_S: [(f32, f32); 7] =
+    [(0.0, 8.0), (0.04, 8.0), (0.08, 5.0), (0.12, 3.0), (0.16, 1.5), (0.22, 0.5), (0.26, 0.0)];
 const PIN_END: f32 = 0.26;
-const PEEK_DELAY: f32 = 0.06;
+const PEEK_DELAY: f32 = 0.10;
 const POUT_A: [(f32, f32); 5] = [(0.0, 1.0), (0.05, 0.92), (0.15, 0.8), (0.21, 0.5), (0.27, 0.0)];
 const POUT_S: [(f32, f32); 5] = [(0.0, 0.0), (0.05, 2.0), (0.1, 4.0), (0.16, 6.0), (0.27, 7.0)];
 const POUT_END: f32 = 0.27;
@@ -723,10 +782,17 @@ pub struct App {
     /// When to release GPU caches (set when a frame burst ends).
     trim_at: Option<Instant>,
     dock: Option<crate::dock::Dock>,
+    /// The top bar across the screen (see `menubar.rs`).
+    menubar: Option<crate::menubar::MenuBar>,
     launcher: Option<crate::launcher::Launcher>,
     /// Settings, in a window of its own (while that window is open).
     settings_win: Option<crate::settings_win::SettingsWin>,
     radial: Option<crate::radial::Radial>,
+    /// The clipboard bar along the bottom of the screen (built the first time its hotkey is pressed).
+    clipbar: Option<crate::clipbar::ClipBar>,
+    mission: Option<crate::mission::Mission>,
+    snip: Option<crate::snip::Snip>,
+    desk: Option<crate::desk::Desk>,
     /// The radial menu's option hid the Windows taskbar.
     radial_hid: bool,
     /// No spring is moving: the backdrop blur may be shown.
@@ -735,6 +801,8 @@ pub struct App {
     region_anim: Option<Rect>,
     fs_hidden: bool,
     user_hidden: bool,
+    /// The launcher is open as a floating island while the notch itself stays a notch.
+    launcher_island: bool,
     shown_once: bool,
 
     tray: Option<Tray>,
@@ -783,6 +851,12 @@ impl App {
         crate::ui::set_look(&cfg.appearance.look);
         crate::ui::set_glow(cfg.glass.glow, cfg.glass.glow_amount);
         crate::ui::set_mono_icons(cfg.appearance.mono_icons);
+        crate::ui::set_island(cfg.appearance.island);
+        crate::gfx::glass_sky::configure(cfg.appearance.glass_icons, cfg.appearance.animated_icons);
+        // the 3D AirPods case is made in the background now, so the first connect or disconnect shows it too
+        if crate::ui::look_alcove() && cfg.modules.is_enabled("bluetooth") {
+            let _ = crate::pods3d::views();
+        }
         let anim = Anim::new(cfg.appearance.notch_width, cfg.appearance.notch_height);
         Ok(Box::new(App {
             hwnd,
@@ -867,15 +941,21 @@ impl App {
             dirty: true,
             trim_at: None,
             dock: None,
+            menubar: None,
             launcher: None,
             settings_win: None,
             radial: None,
+            clipbar: None,
+            mission: None,
+            snip: None,
+            desk: None,
             radial_hid: false,
             settled: true,
             region: None,
             region_anim: None,
             fs_hidden: false,
             user_hidden: false,
+            launcher_island: false,
             shown_once: false,
             tray: None,
             hotkeys: Vec::new(),
@@ -902,6 +982,23 @@ impl App {
 
     /// Second-stage init once the app is reachable from the window proc.
     pub fn start(&mut self) {
+        crate::haptic::set_enabled(self.cfg.general.haptics);
+        crate::corners::configure(self.hwnd, &self.cfg.menubar);
+        crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
+        crate::host::set_bend(self.cfg.launcher.glass_lens);
+        crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
+        crate::glasscap::set_outward(self.cfg.launcher.glass_out);
+        crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
+        crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
+        crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
+        crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
+        crate::launcher::mac27::set_edge(
+            self.cfg.launcher.lit_width,
+            self.cfg.launcher.lit_bright,
+            self.cfg.launcher.lit_fade,
+        );
+        crate::remind::init(SendHwnd::new(self.hwnd));
+        crate::launcher::ask_siri_menu(self.cfg.launcher.ask_siri_menu);
         self.place();
         self.dock_apply();
         self.sync_taskbar();
@@ -938,6 +1035,7 @@ impl App {
             if self.cfg.hotkeys.switch_swipe && !crate::touchpad::register(self.hwnd.0 as isize) {
                 log!("touchpad swipe unavailable");
             }
+            self.desk_sync();
         }
         dragdrop::register_target(self.hwnd, |ev| crate::window::with_app(|a| a.on_drop_event(ev)).unwrap_or(false));
         sys::watch_config(self.bus.clone());
@@ -1000,6 +1098,16 @@ impl App {
             }
             WM_APP_GLASS => {
                 self.live_done();
+                Some(LRESULT(0))
+            }
+            WM_APP_REMIND => {
+                self.remind_fire();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == TIMER_TOP => {
+                if !self.fs_hidden && self.cfg.appearance.keep_on_top {
+                    self.raise_notch();
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == TIMER_WAKE => {
@@ -1093,6 +1201,12 @@ impl App {
                 }
                 Some(LRESULT(1))
             }
+            x if x == crate::corners::WM_CORNER => {
+                if let Some(act) = crate::corners::act(wp.0) {
+                    self.on_hotkey(act);
+                }
+                Some(LRESULT(0))
+            }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 self.place();
                 Some(LRESULT(0))
@@ -1175,6 +1289,9 @@ impl App {
             // a touchpad report: three fingers sideways steps the switcher, lifting them chooses
             let o = crate::touchpad::feed(lp.0);
             if o.hid {
+                if o.up {
+                    self.mission_toggle();
+                }
                 if o.steps != 0 || o.end {
                     self.on_swipe(o.steps, o.end);
                 }
@@ -1634,7 +1751,8 @@ impl App {
             if let Some(h) = self.hover_since {
                 if now >= h + Duration::from_millis(hover_delay_ms as u64) {
                     self.hover_since = None;
-                    let page = self.peek.as_ref().and_then(|p| p.peek.page).or_else(|| self.media_target(self.input.mouse));
+                    let page =
+                        self.peek.as_ref().and_then(|p| p.peek.page).or_else(|| self.media_target(self.input.mouse));
                     self.expand(page);
                 }
             }
@@ -2086,10 +2204,29 @@ impl App {
                     self.next_peek();
                 }
                 None => {
+                    // the "Read" circle on a notification popup: put it away now (the notice stays in the list)
+                    if crate::ui::look_alcove()
+                        && self.peek.as_ref().is_some_and(|a| crate::alcove::peek_notify(&a.peek))
+                    {
+                        let b = self.body_rect();
+                        let inner = Rect::new(b.x + 22.0, b.y + 8.0, b.w - 44.0, b.h - 16.0 - band_room(&self.cfg));
+                        if crate::alcove::notify_read_rect(inner).expand(4.0).contains(p.0, p.1) {
+                            let gone = self.peek.take();
+                            if self.cfg.appearance.motion_cache {
+                                self.peek_out = gone;
+                            }
+                            self.next_peek();
+                            if self.peek.is_some() {
+                                self.peek_out = None;
+                            }
+                            return;
+                        }
+                    }
                     // the volume text of the volume peek opens the mixer
                     let on_volume = self.peek.as_ref().is_some_and(|a| a.peek.key == Some("osd-volume"))
                         && HUD_TEXT.with(|z| z.get()).is_some_and(|z| z.contains(p.0, p.1));
-                    let page = if on_volume { Some(modules::mixer::ID) } else { self.peek.as_ref().and_then(|a| a.peek.page) };
+                    let page =
+                        if on_volume { Some(modules::mixer::ID) } else { self.peek.as_ref().and_then(|a| a.peek.page) };
                     self.expand(page);
                 }
             },
@@ -2123,7 +2260,8 @@ impl App {
                     }
                     // with the media split into two bubbles the notch between them is blank: a click
                     // there opens Home, while the bubbles themselves open the media page
-                    let page = self.media_target(Some(p)).or(if self.anim.split.value > 0.5 { Some(HOME) } else { None });
+                    let page =
+                        self.media_target(Some(p)).or(if self.anim.split.value > 0.5 { Some(HOME) } else { None });
                     self.expand(page);
                 }
             }
@@ -2137,7 +2275,9 @@ impl App {
             self.collapse();
             return;
         }
-        let Some(i) = self.module_index(self.page) else { return };
+        let Some(i) = self.module_index(self.page) else {
+            return;
+        };
         if !self.started[i] || !self.modules[i].wants_keyboard() {
             return;
         }
@@ -2174,7 +2314,10 @@ impl App {
             }
             Action::Launcher => self.launcher_toggle(),
             Action::LauncherClip => self.launcher_clip_toggle(),
+            Action::Mission => self.mission_toggle(),
+            Action::Snip => self.snip_toggle(),
             Action::LauncherAi => self.launcher_ai_toggle(),
+            Action::LauncherVoice => self.launcher_voice_toggle(),
             Action::LauncherRun => self.launcher_run_toggle(),
             Action::LauncherSwitch => self.launcher_switch(false),
             Action::LauncherSwitchBack => self.launcher_switch(true),
@@ -2207,6 +2350,7 @@ impl App {
             }
             "collapse" | "close" => self.collapse(),
             "ai" => self.on_hotkey(Action::Ai),
+            "siri-file" => self.launcher_files_ask(rest.clone()),
             "reload" => self.reload_config(),
             "notify" => {
                 // Scriptable banner: dynamic-notch notify "Title" "Body"
@@ -2239,11 +2383,18 @@ impl App {
             blur: self.cfg.appearance.blur,
             hover: self.cfg.general.expand_on_hover,
             hide_fullscreen: self.cfg.general.hide_in_fullscreen,
+            island: self.cfg.appearance.island,
         }
     }
 
     pub fn on_menu(&mut self, cmd: u32) {
-        let b = |v: bool| if v { "true".to_string() } else { "false".to_string() };
+        let b = |v: bool| {
+            if v {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        };
         match cmd {
             tray::CMD_TOGGLE => self.toggle(),
             tray::CMD_AI => self.on_hotkey(Action::Ai),
@@ -2276,17 +2427,12 @@ impl App {
                 config::set_value("general", "start_with_windows", &b(!self.cfg.general.start_with_windows))
             }
             tray::CMD_BLUR => config::set_value("appearance", "blur", &b(!self.cfg.appearance.blur)),
+            tray::CMD_ISLAND => config::set_value("appearance", "island", &b(!self.cfg.appearance.island)),
             tray::CMD_HOVER => config::set_value("general", "expand_on_hover", &b(!self.cfg.general.expand_on_hover)),
             tray::CMD_FULLSCREEN => {
                 config::set_value("general", "hide_in_fullscreen", &b(!self.cfg.general.hide_in_fullscreen))
             }
-            tray::CMD_EDIT_CONFIG => {
-                let path = config::config_path();
-                if !path.exists() {
-                    let _ = std::fs::write(&path, config::DEFAULT_TEMPLATE);
-                }
-                sys::shell_open(&path.to_string_lossy());
-            }
+            tray::CMD_EDIT_CONFIG => self.open_settings(),
             tray::CMD_OPEN_FOLDER => sys::shell_open(&crate::util::app_dir().to_string_lossy()),
             tray::CMD_RELOAD => self.reload_config(),
             tray::CMD_QUIT => self.quit(),
@@ -2299,10 +2445,28 @@ impl App {
             LoadResult::Ok(c) => {
                 let autostart_changed = c.general.start_with_windows != self.cfg.general.start_with_windows;
                 self.cfg = c;
+                crate::launcher::ask_siri_menu(self.cfg.launcher.ask_siri_menu);
                 crate::ui::set_white_beams(self.cfg.appearance.white_beams);
+                crate::haptic::set_enabled(self.cfg.general.haptics);
+                crate::corners::configure(self.hwnd, &self.cfg.menubar);
+                crate::genie::configure(self.cfg.dock.enabled && self.cfg.dock.genie);
+                crate::host::set_bend(self.cfg.launcher.glass_lens);
+                crate::host::set_bend_dock(self.cfg.launcher.glass_dock);
+                crate::glasscap::set_outward(self.cfg.launcher.glass_out);
+                crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
+                crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
+                crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
+                crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
+                crate::launcher::mac27::set_edge(
+                    self.cfg.launcher.lit_width,
+                    self.cfg.launcher.lit_bright,
+                    self.cfg.launcher.lit_fade,
+                );
                 crate::ui::set_look(&self.cfg.appearance.look);
                 crate::ui::set_glow(self.cfg.glass.glow, self.cfg.glass.glow_amount);
                 crate::ui::set_mono_icons(self.cfg.appearance.mono_icons);
+                crate::ui::set_island(self.cfg.appearance.island);
+                crate::gfx::glass_sky::configure(self.cfg.appearance.glass_icons, self.cfg.appearance.animated_icons);
                 self.dock_apply();
                 self.sync_taskbar();
                 if autostart_changed {
@@ -2310,6 +2474,7 @@ impl App {
                 }
                 self.register_hotkeys();
                 self.sync_modules();
+                self.desk_sync();
                 self.place();
                 self.broadcast(SystemEvent::ConfigReloaded);
                 log!("config reloaded");
@@ -2370,13 +2535,16 @@ impl App {
             let (mut dx, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let scale = dx as f32 / 96.0 * self.cfg.appearance.scale;
-            let win_w = self.cfg.appearance.expanded_width + 2.0 * MARGIN;
+            let win_w = self.cfg.appearance.expanded_width * 1.4 + 2.0 * MARGIN;
             let win_h = WIN_H;
             let wpx = (win_w * scale).ceil() as i32;
             let hpx = (win_h * scale).ceil() as i32;
             let m = mi.rcMonitor;
             let top = if mi.rcWork.top > m.top { mi.rcWork.top } else { m.top };
-            let x = (m.left + m.right) / 2 - wpx / 2;
+            // the island floats a little below the top edge
+            let top = top + if self.island_now() { (10.0 * scale).round() as i32 } else { 0 };
+            let x = (m.left + m.right) / 2 - wpx / 2 + (self.cfg.appearance.offset_x * scale).round() as i32;
+            let top = top + (self.cfg.appearance.offset_y * scale).round() as i32;
             let geom = (x, top, wpx, hpx);
             self.monitor = mon;
             if geom != self.win_px || (scale - self.scale).abs() > 0.001 {
@@ -2518,7 +2686,7 @@ impl App {
                 let content_h = page_content_h(&self.cfg, &self.modules, &self.started, self.page, content_w);
                 t.w = page_w;
                 t.h = top_h() + content_h + bottom_pad();
-                t.r = if crate::ui::look_alcove() { (t.h * 0.23).clamp(34.0, 86.0) } else { 34.0 };
+                t.r = if crate::ui::look_alcove() { (t.h * 0.70).min(t.w * 0.25).clamp(46.0, 260.0) } else { 34.0 };
                 t.ear = 30.0;
                 t.glass = 1.0;
                 t.exp = true;
@@ -2552,13 +2720,14 @@ impl App {
                     t.r = 34.0;
                     t.ear = 28.0;
                 } else if pk.is_some_and(status_pill) {
-                    // caps lock, microphone, USB drive: the name at the left, the state at the right
-                    t.w = 300.0_f32.min(ap.expanded_width);
+                    // caps lock, microphone, USB drive: just an icon and a state dot
+                    t.w = STATUS_W.min(ap.expanded_width);
                     t.h = base_h;
                 } else if pk.is_some_and(bt_pill) {
-                    // a device connecting: the notch just gets wider, earbuds at the left, level ring at the right
-                    t.w = (base_w + 40.0).max(220.0).min(ap.expanded_width);
-                    t.h = base_h;
+                    // a device connecting: one wide pill, earbuds at the left, the name, the battery ring
+                    let (bw, bh) = bt_pill_size(&self.cfg);
+                    t.w = bw;
+                    t.h = bh;
                 } else if let Some(dh) = pk.and_then(|p| dial_height(p, &self.cfg)) {
                     // volume / brightness / battery / Bluetooth as one big round dial
                     t.w = 190.0_f32.min(ap.expanded_width);
@@ -2568,7 +2737,7 @@ impl App {
                 } else if pk.is_some_and(|p| p.is_hud()) {
                     // volume / brightness / battery: one row, icon + bar + value (Alcove: only wider)
                     if crate::ui::look_alcove() {
-                        t.w = 350.0_f32.min(ap.expanded_width);
+                        t.w = 376.0_f32.min(ap.expanded_width);
                         t.h = base_h;
                     } else {
                         t.w = 300.0_f32.min(ap.expanded_width);
@@ -2613,7 +2782,13 @@ impl App {
                     t.r = 24.0;
                     t.ear = 11.0;
                 }
-                t.glass = 0.55;
+                t.glass = if crate::ui::look_alcove()
+                    && self.peek.as_ref().is_some_and(|a| crate::alcove::peek_notify(&a.peek))
+                {
+                    1.0
+                } else {
+                    0.55
+                };
                 t.peek = true;
             }
             Mode::Idle => {
@@ -2640,7 +2815,18 @@ impl App {
                     let shows = !matches!(self.cfg.general.idle_style.as_str(), "pill" | "hidden") || self.hovering;
                     if shows {
                         let n = self.cfg.notch.widgets.len().min(3) as f32;
-                        t.w = t.w.max(26.0 + 66.0 * n);
+                        let need: f32 = self
+                            .idle_glances()
+                            .iter()
+                            .map(|(ic, tx, _, g)| {
+                                let w = (if ic.is_some() { 17.0 } else { 0.0 })
+                                    + tx.chars().count() as f32 * 8.6
+                                    + (if g.is_some() { 34.0 } else { 0.0 })
+                                    + 22.0;
+                                w.max(60.0)
+                            })
+                            .sum();
+                        t.w = t.w.max(26.0 + 66.0 * n).max(need + 14.0);
                     }
                 }
                 if self.hovering && !self.user_hidden && crate::ui::look_alcove() && self.input.down.is_some() {
@@ -2657,13 +2843,50 @@ impl App {
         if crate::ui::look_alcove() && t.h >= 20.0 {
             // one family of corners for every size and state: the radius and the ears follow the height
             // (measured from the reference notch), so the closed notch, peeks and open pages all match
-            t.r = if t.exp { 56.0 } else { (t.h * 0.30).clamp(6.0, 56.0) };
-            t.ear = if t.exp { 14.0 } else { (t.h * 0.085).clamp(3.0, 14.0) };
+            let bt_wide = matches!(self.mode, Mode::Peek) && self.peek.as_ref().is_some_and(|a| bt_pill(&a.peek));
+            t.r = if t.exp {
+                (t.h * 0.70).min(t.w * 0.25).clamp(46.0, 260.0)
+            } else if matches!(self.mode, Mode::Peek)
+                && self.peek.as_ref().is_some_and(|a| crate::alcove::peek_notify(&a.peek))
+            {
+                (t.h * 0.70).min(t.w * 0.25).clamp(46.0, 260.0)
+            } else if bt_wide {
+                t.h * 0.5
+            } else {
+                (t.h * 0.30).clamp(6.0, 56.0)
+            };
+            t.ear = if t.exp {
+                (t.w * 0.09).clamp(18.0, 46.0)
+            } else if matches!(self.mode, Mode::Peek)
+                && self.peek.as_ref().is_some_and(|a| crate::alcove::peek_notify(&a.peek))
+            {
+                (t.w * 0.09).clamp(18.0, 46.0)
+            } else if bt_wide {
+                10.0
+            } else {
+                (t.h * 0.085).clamp(3.0, 14.0)
+            };
+        }
+        if self.island_now() {
+            // a floating island: wider than the notch, no ears, gently rounded corners (a pill only when small)
+            t.w = (t.w * 1.22).min(ap.expanded_width * 1.4);
+            t.r = (t.h * 0.5).min(24.0).min(t.w * 0.5);
+            t.ear = 0.0;
         }
         t
     }
 
+    /// Island shape: the setting, or just for now while the launcher is open as an island.
+    fn island_now(&self) -> bool {
+        self.cfg.appearance.island || self.launcher_island || self.cfg.appearance.offset_y > 0.5
+    }
+
     fn retarget(&mut self) {
+        // the launcher island ends once the notch has folded away again
+        if self.launcher_island && self.mode != Mode::Expanded && self.anim.exp.value < 0.04 {
+            self.launcher_island = false;
+        }
+        crate::ui::set_island(self.island_now());
         let t = self.targets();
         // note when the open notch, a peek and the compact activity start to come or go
         {
@@ -2671,7 +2894,18 @@ impl App {
             let sp = self.cfg.appearance.animation_speed.max(0.25);
             let cm = self.cfg.appearance.close_time;
             if self.veil_exp.on != t.exp {
-                self.veil_exp = Veil { on: t.exp, at: now };
+                // Alcove: the closed notch squeezes first, and the burst (and the content) follow
+                let anti = t.exp && crate::ui::look_alcove() && self.anim.exp.value < 0.05;
+                let lead = if anti { OPEN_ANTI * self.cfg.appearance.open_time / sp } else { 0.0 };
+                self.veil_exp = Veil { on: t.exp, at: now + Duration::from_secs_f32(lead) };
+                if anti {
+                    let a = &mut self.anim;
+                    let (w, h) = (a.w.value, a.h.value);
+                    a.w.set_params(0.13 / sp, 1.0);
+                    a.h.set_params(0.13 / sp, 1.0);
+                    a.w.set_target(w * ANTI_W);
+                    a.h.set_target(h * ANTI_H);
+                }
             }
             // content that comes back right after a close waits until the body has shrunk
             let wait = |exp: &Veil, now: Instant| -> Instant {
@@ -2718,6 +2952,12 @@ impl App {
         let (cm, om) = (self.cfg.appearance.close_time, self.cfg.appearance.open_time);
         let e_exp = Instant::now().saturating_duration_since(self.veil_exp.at).as_secs_f32() * sp;
         let e_peek = Instant::now().saturating_duration_since(self.veil_peek.at).as_secs_f32() * sp;
+        // seconds until the burst, while the notch is still squeezed
+        let burst_in = if t.exp && alcove {
+            self.veil_exp.at.saturating_duration_since(Instant::now()).as_secs_f32()
+        } else {
+            0.0
+        };
         // the open notch is on its way out (only that close is made quicker)
         let leaving = !t.exp && if veils { e_exp < OUT_BODY * cm + 0.4 } else { self.anim.exp.value > 0.05 };
         let a = &mut self.anim;
@@ -2741,14 +2981,18 @@ impl App {
         if t.exp && a.exp.value > 0.9 {
             // moving between open pages: the body resizes with the very same slow, smooth motion
             // as the page sliding up or down, so the two read as one movement
-            a.h.set_params(0.77 / speed, 1.0);
-            a.w.set_params(0.77 / speed, 1.0);
-        } else {
+            // the notch body springs a little (Settings: Page spring); what is drawn inside does not
+            let z = crate::anim::spring_damping(self.cfg.appearance.page_spring);
+            a.h.set_params(0.66 / speed, z);
+            a.w.set_params(0.66 / speed, z);
+        } else if burst_in <= 0.0 {
             a.h.set_params(resp * kh, damp);
             a.w.set_params(resp * kw, damp);
         }
-        a.r.set_params(resp * kr, damp.max(0.9));
-        a.ear.set_params(resp * kr, damp.max(0.9));
+        if burst_in <= 0.0 {
+            a.r.set_params(resp * kr, damp.max(0.9));
+            a.ear.set_params(resp * kr, damp.max(0.9));
+        }
         // Staged like the Mac apps: when closing, the content fades first and the body only then
         // shrinks around the empty space; when opening, the body leads and the content follows.
         let closing = !grow && !t.exp && if veils { e_exp < OUT_BODY * cm } else { a.exp.value > 0.05 };
@@ -2763,10 +3007,19 @@ impl App {
         } else {
             0.0
         };
-        a.w.set_target_delayed(t.w, hold);
-        a.h.set_target_delayed(t.h, hold);
-        a.r.set_target_delayed(t.r, hold);
-        a.ear.set_target_delayed(t.ear, hold);
+        if burst_in > 0.0 {
+            // squeezed and waiting: the burst opens with a springy overshoot (more of it with a higher Bounce)
+            let z = |x: f32| (1.0 - (1.0 - x) * (bounce / 0.3).clamp(0.0, 2.0)).clamp(0.2, 1.0);
+            a.w.set_target_delayed_with(t.w, burst_in, OPEN_W_RESP * om / speed, z(OPEN_W_DAMP));
+            a.h.set_target_delayed_with(t.h, burst_in, OPEN_H_RESP * om / speed, z(OPEN_H_DAMP));
+            a.r.set_target_delayed_with(t.r, burst_in, resp * kr, damp.max(0.9));
+            a.ear.set_target_delayed_with(t.ear, burst_in, resp * kr, damp.max(0.9));
+        } else {
+            a.w.set_target_delayed(t.w, hold);
+            a.h.set_target_delayed(t.h, hold);
+            a.r.set_target_delayed(t.r, hold);
+            a.ear.set_target_delayed(t.ear, hold);
+        }
         a.glass.set_target(t.glass);
         a.shown.set_params(0.5 / speed, 1.0 - 0.5 * bounce);
         a.shown.set_target(if t.shown { 1.0 } else { 0.0 });
@@ -2787,7 +3040,7 @@ impl App {
         let back = if veils && closing { RETURN_AFTER_CLOSE * cm } else { 0.0 };
         fade(&mut a.compact, t.compact, 0.03 + back);
         fade(&mut a.peek, t.peek, 0.04 + back);
-        fade(&mut a.exp, t.exp, 0.09);
+        fade(&mut a.exp, t.exp, burst_in * speed);
     }
 
     fn frame(&mut self) {
@@ -2813,8 +3066,7 @@ impl App {
         // motion is too small to show it). Input or anything else that wants a frame ends it.
         if self.tail
             && !self.dirty
-            && now.duration_since(self.last_frame)
-                < Duration::from_micros(self.frame_gap_us() as u64 * 15 / 8)
+            && now.duration_since(self.last_frame) < Duration::from_micros(self.frame_gap_us() as u64 * 15 / 8)
         {
             self.tm[8] += 1;
             return;
@@ -2835,7 +3087,8 @@ impl App {
         self.tail = moving && self.anim.creeping();
         if self.page_from.is_some() {
             let done = if crate::ui::look_alcove() && self.cfg.appearance.motion_cache {
-                now.saturating_duration_since(self.page_at).as_secs_f32() * self.cfg.appearance.animation_speed.max(0.25)
+                now.saturating_duration_since(self.page_at).as_secs_f32()
+                    * self.cfg.appearance.animation_speed.max(0.25)
                     >= PAGE_SECS * self.cfg.appearance.page_time
             } else {
                 self.anim.page.value > 0.998 && self.anim.page.target >= 1.0
@@ -2979,6 +3232,7 @@ impl App {
                     .filter(|(i, m)| {
                         self.started[*i]
                             && m.has_page()
+                            && (!m.page_empty() || m.id() == self.page)
                             && m.id() != "settings"
                             && m.id() != modules::alcove_launcher::ID
                             && m.id() != modules::mixer::ID
@@ -3018,7 +3272,13 @@ impl App {
             && self.peek.as_ref().is_some_and(|a| a.swap.is_none());
         if !page_band && !peek_band {
             if self.band_since.is_some() {
-                log!("bottom blur off: mode {:?} page {} exp {:.3} dh {:.1}", self.mode, self.page, self.anim.exp.value, body.h - t.h);
+                log!(
+                    "bottom blur off: mode {:?} page {} exp {:.3} dh {:.1}",
+                    self.mode,
+                    self.page,
+                    self.anim.exp.value,
+                    body.h - t.h
+                );
             }
             self.snap_band = None;
             self.band_since = None;
@@ -3040,53 +3300,55 @@ impl App {
             let trans = self.page_from.map(|(from, dir)| (from, dir, self.anim.page.value.clamp(0.0, 1.0)));
             let tabs = if trans.is_some() { self.tab_list() } else { Vec::new() };
             let pages = self.snap_pages.as_ref().map(|(a, b)| (a, b));
-            self.snap_band = self.res.render_snapshot(&self.gfx, scale, region, 0xB4D, self.snap_band.take(), true, |p| {
-                let mut ui = Ui {
-                    p,
-                    input: &input,
-                    fx: &mut scratch,
-                    cfg: &self.cfg,
-                    bus: &self.bus,
-                    now,
-                    accent,
-                    hot: false,
-                    interactive: false,
-                };
-                match trans {
-                    Some(_) => draw_expanded_core(
-                        &mut ui,
-                        full,
-                        &mut self.modules,
-                        &self.started,
-                        &tabs,
-                        page,
-                        trans,
-                        &self.indicators,
-                        pages,
-                    ),
-                    None => draw_body(&mut ui, content, &mut self.modules, &self.started, page),
-                }
-            });
+            self.snap_band =
+                self.res.render_snapshot(&self.gfx, scale, region, 0xB4D, self.snap_band.take(), true, |p| {
+                    let mut ui = Ui {
+                        p,
+                        input: &input,
+                        fx: &mut scratch,
+                        cfg: &self.cfg,
+                        bus: &self.bus,
+                        now,
+                        accent,
+                        hot: false,
+                        interactive: false,
+                    };
+                    match trans {
+                        Some(_) => draw_expanded_core(
+                            &mut ui,
+                            full,
+                            &mut self.modules,
+                            &self.started,
+                            &tabs,
+                            page,
+                            trans,
+                            &self.indicators,
+                            pages,
+                        ),
+                        None => draw_body(&mut ui, content, &mut self.modules, &self.started, page),
+                    }
+                });
         } else if let Some(act) = &self.peek {
             let h = BAND_H.min(body.h * 0.4);
             let region = Rect::new(body.x, body.bottom() - h, body.w, h);
             let left = (act.until.saturating_duration_since(now).as_secs_f32()
                 / act.peek.duration.as_secs_f32().max(0.1))
             .clamp(0.0, 1.0);
-            self.snap_band = self.res.render_snapshot(&self.gfx, scale, region, 0xB4E, self.snap_band.take(), true, |p| {
-                let mut ui = Ui {
-                    p,
-                    input: &input,
-                    fx: &mut scratch,
-                    cfg: &self.cfg,
-                    bus: &self.bus,
-                    now,
-                    accent,
-                    hot: false,
-                    interactive: false,
-                };
-                draw_peek(&mut ui, body, &act.peek, left, None);
-            });
+            self.snap_band =
+                self.res.render_snapshot(&self.gfx, scale, region, 0xB4E, self.snap_band.take(), true, |p| {
+                    let mut ui = Ui {
+                        p,
+                        input: &input,
+                        fx: &mut scratch,
+                        cfg: &self.cfg,
+                        bus: &self.bus,
+                        now,
+                        accent,
+                        hot: false,
+                        interactive: false,
+                    };
+                    draw_peek(&mut ui, body, &act.peek, left, None);
+                });
         }
         // blend the strip's blur levels into one picture, drawn later in a single fill
         let baked = match self.snap_band.as_mut() {
@@ -3106,7 +3368,7 @@ impl App {
     /// let go a moment after the notch closes. Once the notch has settled, the rim is worked out
     /// from that copy and uploaded as one small picture; that is redone only if the size changes.
     fn prepare_rim(&mut self, now: Instant) {
-        if !(self.cfg.appearance.glass_look && crate::ui::look_glass()) || self.mode == Mode::Idle {
+        if NOTCH_LIVE_ONLY || !(self.cfg.appearance.glass_look && crate::ui::look_glass()) || self.mode == Mode::Idle {
             // nothing is kept while the notch is closed: the next opening takes a fresh copy
             self.refr_shot = None;
             self.refr_rim = None;
@@ -3195,7 +3457,10 @@ impl App {
             && !self.settled
             && !still
             && self.refr_rim.is_some()
-            && self.rim_t.is_some_and(|t| now.saturating_duration_since(t) < (self.rim_cost * 3).clamp(Duration::from_millis(16), Duration::from_millis(45)))
+            && self.rim_t.is_some_and(|t| {
+                now.saturating_duration_since(t)
+                    < (self.rim_cost * 3).clamp(Duration::from_millis(16), Duration::from_millis(45))
+            })
         {
             self.rim_ok = true;
             return;
@@ -3388,7 +3653,8 @@ impl App {
             return;
         }
         let steady = self.rim_last.is_some_and(|(geo, _)| self.rim_geo == Some(geo));
-        let (Some((_, shape)), true) = (self.rim_last, steady && self.rim_ok && self.page_from.is_none() && self.settled)
+        let (Some((_, shape)), true) =
+            (self.rim_last, steady && self.rim_ok && self.page_from.is_none() && self.settled)
         else {
             self.live_next = Some(now + Duration::from_millis(120));
             return;
@@ -3400,7 +3666,9 @@ impl App {
         let job = std::thread::Builder::new().name("glass".into()).spawn(move || {
             // behind everything else: the notch's own drawing always comes first
             unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             let out = crate::refract::refresh(x, y, w, h, prev, shape);
@@ -3419,7 +3687,9 @@ impl App {
 
     /// A refresh has finished: use the new copy, and melt the new rim in over the old one.
     fn live_done(&mut self) {
-        let Some(rx) = self.live_rx.as_ref() else { return };
+        let Some(rx) = self.live_rx.as_ref() else {
+            return;
+        };
         let out = match rx.try_recv() {
             Ok(out) => out,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -3519,7 +3789,8 @@ impl App {
             let el = |v: &Veil| now.saturating_duration_since(v.at).as_secs_f32() * sp;
             let e = el(&self.veil_exp);
             f.exp = if self.veil_exp.on {
-                run(&IN_A, &IN_S, (e - OPEN_DELAY * om) / (IN_T * om), IN_END)
+                // opening: the content waits for the body, then clears from a blur
+                run(&IN_A, &IN_S, (e - OPEN_DELAY * om) / (IN_T * om), IN_END).map(|l| Layer { sigma: 0.0, ..l })
             } else {
                 run(&OUT_A, &OUT_S, e / (CLOSE_T * cm), OUT_END)
             };
@@ -3533,8 +3804,7 @@ impl App {
                 };
                 let e = el(&self.veil_act);
                 if self.veil_act.on && self.activity.is_some() {
-                    f.act = run(&PIN_A, &PIN_S, e - PEEK_DELAY, PIN_END)
-                        .map(|l| Layer { sigma: l.sigma * 0.75, ..l });
+                    f.act = run(&PIN_A, &PIN_S, e - PEEK_DELAY, PIN_END).map(|l| Layer { sigma: l.sigma * 0.75, ..l });
                 }
             }
         }
@@ -3620,9 +3890,9 @@ impl App {
         if want_peek {
             let reuse = self.snap_peek.take();
             if let Some(pk) = self.peek.as_ref().or(self.peek_out.as_ref()) {
-                let left =
-                    (pk.until.saturating_duration_since(now).as_secs_f32() / pk.peek.duration.as_secs_f32().max(0.1))
-                        .clamp(0.0, 1.0);
+                let left = (pk.until.saturating_duration_since(now).as_secs_f32()
+                    / pk.peek.duration.as_secs_f32().max(0.1))
+                .clamp(0.0, 1.0);
                 self.snap_peek = self.res.render_snapshot(&self.gfx, scale, region, 7, reuse, true, |p| {
                     let mut ui = Ui {
                         p,
@@ -3716,6 +3986,7 @@ impl App {
             if !fresh {
                 let tabs = self.tab_list();
                 let region = clamp(full);
+                crate::alcove::set_open(1.0);
                 self.snap_all = self.res.render_snapshot(&self.gfx, scale, region, key, None, false, |p| {
                     let mut ui = Ui {
                         p,
@@ -3745,7 +4016,9 @@ impl App {
         }
 
         if want_pages {
-            let Some((from, _)) = self.page_from else { return };
+            let Some((from, _)) = self.page_from else {
+                return;
+            };
             // each page is drawn at its own size, centred; the picture is as big as the larger one
             let (gf, gt) = (
                 page_size(&self.cfg, &self.modules, &self.started, from),
@@ -3796,6 +4069,7 @@ impl App {
 
     fn render(&mut self, now: Instant) -> Effects {
         let mut fx = Effects::default();
+        self.res.set_true_blur(self.cfg.appearance.true_blur);
         self.prepare_snapshots(now);
         let (dc, off) = match self.host.begin_draw() {
             Ok(v) => v,
@@ -3812,8 +4086,13 @@ impl App {
             let a = &self.cfg.appearance;
             Look {
                 shadow: a.shadow,
-                blur: a.blur,
-                expanded_opacity: a.expanded_opacity,
+                // the liquid glass look: Windows' live blur shows through (a little see-through always)
+                blur: a.blur || (NOTCH_LIVE_ONLY && a.glass_look && crate::ui::look_glass()),
+                expanded_opacity: if NOTCH_LIVE_ONLY && a.glass_look && crate::ui::look_glass() {
+                    a.expanded_opacity.min(0.82)
+                } else {
+                    a.expanded_opacity
+                },
                 collapsed_opacity: a.collapsed_opacity,
                 notch_height: a.notch_height,
                 glass_look: a.glass_look,
@@ -3875,11 +4154,22 @@ impl App {
         let a_compact = self.anim.compact.value;
         let a_peek = self.anim.peek.value;
         let a_exp = self.anim.exp.value;
-        crate::alcove::set_open(a_exp);
+        crate::alcove::set_open(if crate::ui::look_alcove() && self.cfg.appearance.motion_cache { 1.0 } else { a_exp });
         let (vexp, vpeek, vact) = (self.vf.exp, self.vf.peek, self.vf.act);
+        let opening = self.veil_exp.on;
+        // how far the content's own slide has got (0..1), on the same clock as its blur
+        let veil_k = {
+            let ap = &self.cfg.appearance;
+            let e = now.saturating_duration_since(self.veil_exp.at).as_secs_f32() * ap.animation_speed.max(0.25);
+            if opening {
+                ((e - OPEN_DELAY * ap.open_time) / (IN_T * ap.open_time * IN_END)).clamp(0.0, 1.0)
+            } else {
+                (e / (CLOSE_T * ap.close_time * OUT_END)).clamp(0.0, 1.0)
+            }
+        };
         let veils = crate::ui::look_alcove() && self.cfg.appearance.motion_cache;
-        let page_e = now.saturating_duration_since(self.page_at).as_secs_f32()
-            * self.cfg.appearance.animation_speed.max(0.25);
+        let page_e =
+            now.saturating_duration_since(self.page_at).as_secs_f32() * self.cfg.appearance.animation_speed.max(0.25);
         let target_h = self.targets().h;
         // read before the painter borrows the window's resources
         let page_w = self.page_width();
@@ -3924,11 +4214,21 @@ impl App {
             let mut p = Painter::new(dc.clone(), &self.gfx, &mut self.res, scale, off.x as f32, off.y as f32);
             p.clear();
             if body.bottom() > 0.25 || !bubble_list.is_empty() {
+                // while the launcher is open the notch ends under the search bar: the results and the buttons float
+                let floating = self.mode == Mode::Expanded
+                    && self.page == modules::alcove_launcher::ID
+                    && crate::ui::look_alcove()
+                    && modules::alcove_launcher::floating();
+                let fill = if floating {
+                    Rect::new(body.x, body.y, body.w, (crate::alcove::TOP + 46.0 + 6.0).min(body.h))
+                } else {
+                    body
+                };
                 // shadow: follows the notch's own outline, and only shows once the notch is open or
                 // showing a peek, never for the small collapsed (or hovered) notch
                 if ap.shadow {
                     let grown = ((body.h - ap.notch_height - 18.0) / 60.0).clamp(0.0, 1.0);
-                    p.notch_shadow(body, a_r, a_ear, 0.5 * smoothstep(0.0, 1.0, grown));
+                    p.notch_shadow(fill, a_r, a_ear, 0.5 * smoothstep(0.0, 1.0, grown));
                 }
                 // secondary activity bubble (drawn first; the main body covers it while sliding out)
                 let sec_v = self.anim.sec.value;
@@ -4002,9 +4302,9 @@ impl App {
                 let bg_alpha = lerp(ap.collapsed_opacity, opaque, a_glass);
                 // no blur while moving: stay a little more solid so it doesn't flash
                 let bg_alpha = if ap.blur && see_through && !settled { bg_alpha.max(0.94) } else { bg_alpha };
-                if let Some(g) = gfx::notch_path(&p, body, a_r, a_ear) {
+                if let Some(g) = gfx::notch_path(&p, fill, a_r, a_ear) {
                     let bh = self.snap_band.as_ref().map_or(BAND_H, |b| b.rect.h);
-                    if band_k > 0.01 && body.h > bh * 2.0 {
+                    if band_k > 0.01 && fill.h > bh * 2.0 {
                         // Alcove: the glass turns see-through toward the bottom edge
                         // it starts higher up and follows a gentle S, so there is no point where the
                         // black visibly begins to thin out
@@ -4021,7 +4321,7 @@ impl App {
                             let e = 0.6 * t * t * (3.0 - 2.0 * t) + 0.4 * t;
                             *st = (from + span * t, Color::black(bg_alpha * (1.0 - drop * e)));
                         }
-                        p.fill_geometry_vgrad(&g, body.y, body.bottom(), &stops);
+                        p.fill_geometry_vgrad(&g, fill.y, fill.bottom(), &stops);
                     } else {
                         p.fill_geometry(&g, Color::black(bg_alpha));
                     }
@@ -4029,7 +4329,7 @@ impl App {
 
                 // the glass lies under the content, so buttons and text stay sharp over it
                 p.push_clip(body);
-                if glass && self.rim_k > 0.003 && body.h >= 56.0 && a_glass > 0.01 {
+                if glass && !floating && self.rim_k > 0.003 && body.h >= 56.0 && a_glass > 0.01 {
                     // the glass edge: the screen behind, bent along the rim (see `prepare_rim`)
                     if let Some((key, pic)) = &self.refr_rim {
                         let a = a_glass * self.rim_k;
@@ -4037,11 +4337,20 @@ impl App {
                         // is stretched to the notch's size now, so nothing shows at its edges
                         let fit = |r: &gfx::RimPic, at: Option<Rect>| -> Rect {
                             match at {
-                                Some(o) if o.w > 8.0 && o.h > 8.0 && ((o.w - body.w).abs() + (o.h - body.h).abs()) > 0.05 => {
+                                Some(o)
+                                    if o.w > 8.0
+                                        && o.h > 8.0
+                                        && ((o.w - body.w).abs() + (o.h - body.h).abs()) > 0.05 =>
+                                {
                                     let (sx, sy) = (body.w / o.w, body.h / o.h);
                                     let (ocx, ncx) = (o.x + o.w * 0.5, body.x + body.w * 0.5);
                                     let r = r.rect;
-                                    Rect::new(ncx + (r.x - ocx) * sx, body.bottom() + (r.y - o.bottom()) * sy, r.w * sx, r.h * sy)
+                                    Rect::new(
+                                        ncx + (r.x - ocx) * sx,
+                                        body.bottom() + (r.y - o.bottom()) * sy,
+                                        r.w * sx,
+                                        r.h * sy,
+                                    )
                                 }
                                 _ => r.rect,
                             }
@@ -4148,17 +4457,32 @@ impl App {
                         // opening or closing: the finished picture is only faded and scaled
                         Some(snap) => {
                             ui.interactive = false;
+                            // the content rises into place as it sharpens, and lifts a little as it goes
+                            let dy = match vexp {
+                                // in: drops 44 px down into place from the top, quick at first and settling softly
+                                Some(_) if opening => 0.0,
+                                // out: goes back up the way it came, before the body closes round it
+                                Some(_) => -30.0 * veil_k * veil_k,
+                                None => 0.0,
+                            };
                             if vexp.is_some() {
-                                ui.p.snapshot_blurred(snap, 0.0, 0.0, 1.0);
+                                if opening {
+                                    // the widgets overshoot a beat after the notch: they grow in a little big, then settle
+                                    let om = ui.cfg.appearance.open_time;
+                                    let eo = veil_k * IN_T * om * IN_END + OPEN_DELAY * om;
+                                    let sc = content_scale(eo - CONTENT_LAG * om);
+                                    ui.p.snapshot_blurred_scaled(snap, sc, 0.0, dy, 1.0);
+                                } else {
+                                    ui.p.snapshot_blurred(snap, 0.0, dy, 1.0);
+                                }
                             } else {
-                                ui.p.snapshot(snap, 0.0, 0.0, 1.0);
+                                ui.p.snapshot(snap, 0.0, dy, 1.0);
                             }
                         }
                         None => {
-                            let trans =
-                                self.page_from.map(|(from, dir)| {
-                                    (from, dir, if veils { page_e } else { self.anim.page.value.clamp(0.0, 1.0) })
-                                });
+                            let trans = self.page_from.map(|(from, dir)| {
+                                (from, dir, if veils { page_e } else { self.anim.page.value.clamp(0.0, 1.0) })
+                            });
                             let pages = self.snap_pages.as_ref().map(|(a, b)| (a, b));
                             // the strip along the bottom is drawn from its own picture (sharp, then
                             // softer toward the rim), so the live page stops just above it
@@ -4194,7 +4518,7 @@ impl App {
                 if crate::ui::look_alcove() {
                     if let Some(t0) = self.opened_at {
                         let t = now.saturating_duration_since(t0).as_secs_f32() / 0.6;
-                        if t < 1.0 && self.mode == Mode::Expanded {
+                        if false && t < 1.0 && self.mode == Mode::Expanded {
                             // a soft band of light crosses the top of the notch as it opens
                             let e = 1.0 - (1.0 - t).powi(3);
                             let cx = body.x - 90.0 + (body.w + 180.0) * e;
@@ -4298,7 +4622,9 @@ impl App {
 
     /// Draw the Settings window once more (after the keys that came in) and carry out what the page asked for.
     fn settings_refresh(&mut self) {
-        let Some(mut win) = self.settings_win.take() else { return };
+        let Some(mut win) = self.settings_win.take() else {
+            return;
+        };
         let Some(i) = self.module_index("settings") else {
             self.settings_win = Some(win);
             return;
@@ -4334,6 +4660,11 @@ impl App {
         r
     }
 
+    /// Messages for the Siri chat window (it draws with this device).
+    pub fn siri_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        crate::launcher::mac27::siri::handle(&self.gfx, hwnd, msg, wp, lp)
+    }
+
     /// The launcher's settings, with the Gemini settings it asks with.
     fn launcher_cfg(&mut self) -> crate::config::LauncherCfg {
         let mut cfg = self.cfg.launcher.clone();
@@ -4347,14 +4678,23 @@ impl App {
     /// The Alcove look with `[launcher] alcove` on: a launcher hotkey opens the launcher inside the notch (the
     /// same hotkey again puts it away). False when Tuna's launcher should answer instead.
     fn alcove_launch(&mut self, what: &str) -> bool {
-        if !crate::ui::look_alcove() || !self.cfg.launcher.alcove {
+        if !crate::ui::look_alcove()
+            || (self.cfg.launcher.mac27 && !what.starts_with("switch"))
+            || !(self.cfg.launcher.alcove || what.starts_with("switch"))
+        {
             return false;
         }
-        let Some(i) = self.module_index(modules::alcove_launcher::ID) else { return false };
+        let Some(i) = self.module_index(modules::alcove_launcher::ID) else {
+            return false;
+        };
         if !self.started[i] {
             return false;
         }
         let showing = self.mode == Mode::Expanded && self.page == modules::alcove_launcher::ID;
+        if self.cfg.launcher.island_style && !showing {
+            self.launcher_island = true;
+            crate::ui::set_island(true);
+        }
         let mut fx = Effects::default();
         {
             let mut cx =
@@ -4372,6 +4712,36 @@ impl App {
     }
 
     /// The Gemini hotkey: the launcher as a one-question chat, or put it away again.
+    /// Win+G: the launcher opens as Siri and starts listening.
+    fn launcher_voice_toggle(&mut self) {
+        if self.launcher.is_none() {
+            match crate::launcher::Launcher::new(&self.gfx, self.host.compositor.clone()) {
+                Ok(l) => self.launcher = Some(l),
+                Err(e) => {
+                    log!("launcher failed to start: {e}");
+                    return;
+                }
+            }
+        }
+        let (cfg, scale) = (self.launcher_cfg(), self.cfg.appearance.scale);
+        if let Some(l) = self.launcher.as_mut() {
+            l.configure(cfg);
+            l.toggle_voice(&self.gfx, scale);
+        }
+    }
+
+    /// "Ask Siri" from Explorer's right-click menu: the Siri pill opens with the file beside the question.
+    fn launcher_files_ask(&mut self, paths: Vec<String>) {
+        let Some(scale) = self.launcher_ready() else {
+            return;
+        };
+        if let Some(l) = self.launcher.as_mut() {
+            for p in paths.iter().filter(|p| !p.trim().is_empty()) {
+                l.files_ask(&self.gfx, scale, p.trim());
+            }
+        }
+    }
+
     fn launcher_ai_toggle(&mut self) {
         if self.alcove_launch("ai") {
             return;
@@ -4408,12 +4778,46 @@ impl App {
         Some(self.cfg.appearance.scale)
     }
 
+    /// The Siri icon on the top bar: the pill opens right under it.
+    fn launcher_siri_at(&mut self, x: i32, y: i32) {
+        let Some(scale) = self.launcher_ready() else {
+            return;
+        };
+        if let Some(l) = self.launcher.as_mut() {
+            l.siri_at(&self.gfx, scale, x, y);
+        }
+    }
+
+    /// A timer or reminder went off: the Siri card shows it.
+    fn remind_fire(&mut self) {
+        let lines = crate::remind::take_fired();
+        // a timer started or ended: the notch looks again (its bubble shows or goes)
+        let mut fx = Effects::default();
+        fx.redraw = true;
+        self.apply_effects(fx);
+        self.schedule_wake();
+        if lines.is_empty() {
+            return;
+        }
+        log!("remind: {} went off", lines.len());
+        // the notch says it too, whatever the launcher does
+        self.push_peek(Peek::new(Icon::Bell, palette::BLUE, "Timer".to_string(), lines.join("  ")).duration_ms(9000));
+        let Some(scale) = self.launcher_ready() else {
+            return;
+        };
+        if let Some(l) = self.launcher.as_mut() {
+            l.remind_show(&self.gfx, scale, &lines.join("\n"));
+        }
+    }
+
     /// The switcher hotkey (Alt+Tab): the launcher as a row of the open windows; pressed again it steps on.
     fn launcher_switch(&mut self, back: bool) {
         if self.alcove_launch(if back { "switch-back" } else { "switch" }) {
             return;
         }
-        let Some(scale) = self.launcher_ready() else { return };
+        let Some(scale) = self.launcher_ready() else {
+            return;
+        };
         if let Some(l) = self.launcher.as_mut() {
             l.windows_step(&self.gfx, scale, back);
         }
@@ -4425,8 +4829,11 @@ impl App {
         for _ in 0..steps.unsigned_abs() {
             self.launcher_switch(steps < 0);
         }
-        if end {
-            self.alcove_launch("switch-end");
+        // (in the Alcove look its own switcher opens it; otherwise the launcher's)
+        if end && !self.alcove_launch("switch-end") {
+            if let Some(l) = self.launcher.as_mut() {
+                l.windows_finish();
+            }
         }
     }
 
@@ -4435,30 +4842,126 @@ impl App {
         if self.alcove_launch("run") {
             return;
         }
-        let Some(scale) = self.launcher_ready() else { return };
+        let Some(scale) = self.launcher_ready() else {
+            return;
+        };
         if let Some(l) = self.launcher.as_mut() {
             l.toggle_run(&self.gfx, scale);
         }
     }
 
-    /// The clipboard hotkey: the launcher as a history of what was copied, or put it away again.
-    fn launcher_clip_toggle(&mut self) {
-        if self.alcove_launch("clip") {
+    /// Messages for the windows of the desktop widgets.
+    pub fn desk_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let d = self.desk.as_mut()?;
+        d.handle(&self.gfx, hwnd, msg, wp, lp)
+    }
+
+    /// Make the desktop widgets match the settings.
+    fn desk_sync(&mut self) {
+        let specs = crate::desk::parse_items(&self.cfg.desk.items);
+        if specs.is_empty() && self.desk.as_ref().is_none_or(|d| d.is_empty()) {
             return;
         }
-        if self.launcher.is_none() {
-            match crate::launcher::Launcher::new(&self.gfx, self.host.compositor.clone()) {
-                Ok(l) => self.launcher = Some(l),
+        if self.desk.is_none() {
+            self.desk = Some(crate::desk::Desk::new());
+        }
+        let comp = self.host.compositor.clone();
+        let scale = self.cfg.appearance.scale;
+        if let Some(d) = self.desk.as_mut() {
+            d.sync(&self.gfx, &comp, specs, scale);
+        }
+    }
+
+    /// Win+S: the screen freezes under a crosshair; what is chosen goes to Siri.
+    fn snip_toggle(&mut self) {
+        if self.snip.is_none() {
+            match crate::snip::Snip::new(&self.gfx, self.host.compositor.clone()) {
+                Ok(s) => self.snip = Some(s),
                 Err(e) => {
-                    log!("launcher failed to start: {e}");
+                    log!("snip failed to start: {e}");
                     return;
                 }
             }
         }
-        let (cfg, scale) = (self.launcher_cfg(), self.cfg.appearance.scale);
+        // the launcher goes first, so that it is not in the picture
         if let Some(l) = self.launcher.as_mut() {
-            l.configure(cfg);
-            l.toggle_clip(&self.gfx, scale);
+            l.hide();
+        }
+        if let Some(s) = self.snip.as_mut() {
+            s.toggle(&self.gfx);
+        }
+    }
+
+    /// Messages for the snip window.
+    pub fn snip_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let s = self.snip.as_mut()?;
+        let r = s.handle(&self.gfx, msg, wp, lp);
+        if let Some(png) = s.take_result() {
+            self.snip_done(png);
+        }
+        r
+    }
+
+    /// The area was chosen: the launcher opens as the Siri pill with it.
+    fn snip_done(&mut self, png: Vec<u8>) {
+        let Some(scale) = self.launcher_ready() else {
+            if let Some(s) = self.snip.as_mut() {
+                s.release();
+            }
+            return;
+        };
+        if let Some(l) = self.launcher.as_mut() {
+            l.snip_ask(&self.gfx, scale, png);
+        }
+        // the chosen area stays on screen just under Siri until Siri is put away
+        if let (Some(s), Some(l)) = (self.snip.as_mut(), self.launcher.as_ref()) {
+            s.hold_under(l.hwnd());
+        }
+    }
+
+    /// Messages for the Mission Control window.
+    pub fn mission_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let m = self.mission.as_mut()?;
+        m.handle(&self.gfx, msg, wp, lp)
+    }
+
+    /// Win+Tab or three fingers up: every open window in a grid, or put it away again.
+    fn mission_toggle(&mut self) {
+        if self.mission.is_none() {
+            match crate::mission::Mission::new(&self.gfx, self.host.compositor.clone()) {
+                Ok(m) => self.mission = Some(m),
+                Err(e) => {
+                    log!("mission control failed to start: {e}");
+                    return;
+                }
+            }
+        }
+        let scale = self.cfg.appearance.scale;
+        if let Some(m) = self.mission.as_mut() {
+            m.toggle(&self.gfx, scale);
+        }
+    }
+
+    /// Messages for the clipboard bar's own window.
+    pub fn clipbar_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let c = self.clipbar.as_mut()?;
+        c.handle(&self.gfx, msg, wp, lp)
+    }
+
+    /// The clipboard hotkey: the bar of what was copied along the bottom of the screen, or put it away again.
+    fn launcher_clip_toggle(&mut self) {
+        if self.clipbar.is_none() {
+            match crate::clipbar::ClipBar::new(&self.gfx, self.host.compositor.clone()) {
+                Ok(c) => self.clipbar = Some(c),
+                Err(e) => {
+                    log!("clipboard bar failed to start: {e}");
+                    return;
+                }
+            }
+        }
+        let scale = self.cfg.appearance.scale;
+        if let Some(c) = self.clipbar.as_mut() {
+            c.toggle(&self.gfx, scale);
         }
     }
 
@@ -4584,6 +5087,8 @@ impl App {
 
     /// Start, update or remove the dock to match the settings.
     fn dock_apply(&mut self) {
+        self.menubar_apply();
+        self.top_apply();
         if !self.cfg.dock.enabled {
             self.dock = None;
             return;
@@ -4608,6 +5113,7 @@ impl App {
 
     /// The screen or the monitor changed: put the dock where it belongs.
     fn dock_relocate(&mut self) {
+        self.menubar_relocate();
         let (mon, scale) = (self.monitor, self.cfg.appearance.scale);
         if mon.is_invalid() {
             return;
@@ -4617,17 +5123,111 @@ impl App {
         }
     }
 
+    /// Messages for the top bar's own window.
+    pub fn menubar_message(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let hidden = self.fs_hidden;
+        let b = self.menubar.as_mut()?;
+        let r = b.handle(&self.gfx, hidden, msg, wp, lp);
+        // "Quit Notch" in the logo menu
+        for cmd in b.take_cmds() {
+            match cmd {
+                crate::menubar::BarCmd::Quit => self.on_menu(tray::CMD_QUIT),
+                crate::menubar::BarCmd::Volume(v) => modules::osd::set_volume(&self.bus, v),
+                crate::menubar::BarCmd::Brightness(p) => modules::osd::set_brightness(p),
+                crate::menubar::BarCmd::Siri(x, y) => self.launcher_siri_at(x, y),
+            }
+        }
+        r
+    }
+
+    /// Start, update or remove the top bar to match the settings.
+    fn menubar_apply(&mut self) {
+        if !self.cfg.menubar.enabled {
+            self.menubar = None;
+            return;
+        }
+        if self.menubar.is_none() {
+            match crate::menubar::MenuBar::new(&self.gfx, self.host.compositor.clone()) {
+                Ok(b) => {
+                    crate::menubar::NOTCH_HWND.store(self.hwnd.0 as isize, Ordering::Relaxed);
+                    self.menubar = Some(b);
+                }
+                Err(e) => {
+                    log!("top bar failed to start: {e}");
+                    return;
+                }
+            }
+        }
+        let mon = self.monitor;
+        if mon.is_invalid() {
+            return;
+        }
+        let (bar, top) = (self.cfg.menubar.clone(), self.cfg.appearance.keep_on_top);
+        let (notch_w, scale) = (self.cfg.appearance.notch_width, self.cfg.appearance.scale);
+        if let Some(b) = self.menubar.as_mut() {
+            b.configure(&self.gfx, &bar, top, notch_w, mon, scale);
+        }
+    }
+
+    fn menubar_relocate(&mut self) {
+        let (mon, scale) = (self.monitor, self.cfg.appearance.scale);
+        if mon.is_invalid() {
+            return;
+        }
+        if let Some(b) = self.menubar.as_mut() {
+            b.relocate(&self.gfx, mon, scale);
+        }
+    }
+
+    /// Start or stop the timer that keeps the notch above other topmost windows.
+    fn top_apply(&mut self) {
+        unsafe {
+            if self.cfg.appearance.keep_on_top {
+                SetTimer(Some(self.hwnd), TIMER_TOP, 1500, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TOP);
+            }
+        }
+    }
+
+    fn raise_notch(&self) {
+        unsafe {
+            // our own windows (the launcher, Settings) are in front on purpose
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+            if pid == std::process::id() {
+                return;
+            }
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     fn recover_device(&mut self) {
         if self.gfx.recreate_devices().is_ok() {
             let _ = self.host.set_rendering_device(&self.gfx);
             if let Some(d) = self.dock.as_mut() {
                 d.recover(&self.gfx);
             }
+            if let Some(b) = self.menubar.as_mut() {
+                b.recover(&self.gfx);
+            }
             if let Some(l) = self.launcher.as_mut() {
                 l.recover(&self.gfx);
             }
             if let Some(r) = self.radial.as_mut() {
                 r.recover(&self.gfx);
+            }
+            if let Some(c) = self.clipbar.as_mut() {
+                c.recover(&self.gfx);
+            }
+            if let Some(m) = self.mission.as_mut() {
+                m.recover(&self.gfx);
+            }
+            if let Some(s) = self.snip.as_mut() {
+                s.recover(&self.gfx);
+            }
+            if let Some(d) = self.desk.as_mut() {
+                d.recover(&self.gfx);
             }
             self.snap_all = None;
             self.snap_pages = None;
@@ -4687,9 +5287,6 @@ fn draw_idle_widgets(ui: &mut Ui, body: Rect, items: &[Glance], base_h: f32) {
     ui.p.alpha = alpha * k;
     let h = body.h.min(base_h + 6.0);
     let cy = body.y + h * 0.5;
-    let n = items.len().min(3);
-    let slot_w = ((body.w - 20.0) / n as f32).min(86.0);
-    let x0 = body.cx() - slot_w * n as f32 * 0.5;
     let al = crate::ui::look_alcove();
     let base = if al {
         // Alcove: plain white text, a little larger, no dividers and no tick gauges
@@ -4697,14 +5294,39 @@ fn draw_idle_widgets(ui: &mut Ui, body: Rect, items: &[Glance], base_h: f32) {
     } else {
         TextStyle::new((base_h * 0.42).clamp(11.0, 14.0), palette::TEXT).semibold().display()
     };
+    let isz = 13.0;
+    // every widget gets the room it needs (a charging battery shows a bolt, the number and the glyph),
+    // so no text is ever cut short; only when the notch itself cannot grow are they squeezed evenly
+    let nat: Vec<f32> = items
+        .iter()
+        .take(3)
+        .map(|(icon, text, _, gauge)| {
+            let (tw, _) = ui.p.measure(text, &base);
+            let iw = if icon.is_some() { isz + 4.0 } else { 0.0 };
+            let gw = if gauge.is_some() {
+                if al {
+                    34.0
+                } else {
+                    36.0
+                }
+            } else {
+                0.0
+            };
+            (iw + tw + gw + 22.0).max(60.0)
+        })
+        .collect();
+    let total: f32 = nat.iter().sum();
+    let fit = ((body.w - 12.0) / total.max(1.0)).min(1.0);
+    let mut sx = body.cx() - total * fit * 0.5;
     for (i, (icon, text, color, gauge)) in items.iter().take(3).enumerate() {
         let st = if al { base } else { base.color(*color) };
-        let slot = Rect::new(x0 + i as f32 * slot_w, body.y, slot_w, h);
+        let slot_w = nat[i] * fit;
+        let slot = Rect::new(sx, body.y, slot_w, h);
+        sx += slot_w;
         // a single faint tick between neighbours
         if i > 0 && !al {
             ui.p.fill_rounded(Rect::new(slot.x - 0.75, cy - 5.0, 1.5, 10.0), 0.75, Color::white(0.16));
         }
-        let isz = 13.0;
         let (iw, gap) = if icon.is_some() { (isz, 4.0) } else { (0.0, 0.0) };
         let (tw, _) = ui.p.measure(text, &st);
         let gw = if gauge.is_some() {
@@ -4842,7 +5464,61 @@ thread_local! {
     static HUD_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
-/// Remember where the volume text of the peek is (and show the pointer over it), so a click on it can open the mixer.
+// Remember where the volume text of the peek is (and show the pointer over it), so a click on it can open the mixer.
+thread_local! {
+    /// The level popup: the level last seen, when it last moved, and when it was last drawn.
+    static HUD_SEEN: std::cell::Cell<Option<(f32, Instant, Instant)>> = const { std::cell::Cell::new(None) };
+    /// The glyph on show, the one it is turning into, and when that began.
+    static HUD_GLYPH: std::cell::Cell<(i32, i32, Option<Instant>)> = const { std::cell::Cell::new((100, 100, None)) };
+}
+
+/// (the level moved a moment ago, the glyph to draw, its size 0..1+): when the glyph changes (the
+/// speaker gains or loses a wave) it shrinks almost to a dot, swaps and grows back with a little spring.
+fn hud_motion(now: Instant, frac: f32, variant: i32) -> (bool, i32, f32) {
+    let seen = HUD_SEEN.get();
+    let fresh = seen.is_none_or(|(_, _, at)| now.saturating_duration_since(at).as_secs_f32() > 0.35);
+    let (mut last, mut moved) = match seen {
+        Some((l, m, _)) if !fresh => (l, m),
+        _ => (frac, now),
+    };
+    if (frac - last).abs() > 0.0005 {
+        last = frac;
+        moved = now;
+    }
+    HUD_SEEN.set(Some((last, moved, now)));
+    let recent = now.saturating_duration_since(moved).as_secs_f32() < 0.55;
+    let (mut shown, mut target, mut began) = HUD_GLYPH.get();
+    if fresh {
+        shown = variant;
+        target = variant;
+        began = None;
+    }
+    if variant != target {
+        target = variant;
+        began = Some(now);
+    }
+    let mut scale = 1.0;
+    match began {
+        Some(t0) => {
+            let t = now.saturating_duration_since(t0).as_secs_f32();
+            if t < 0.12 {
+                let u = t / 0.12;
+                scale = 1.0 - 0.72 * u * u * (3.0 - 2.0 * u);
+            } else if t < 0.40 {
+                shown = target;
+                let v = (t - 0.12) / 0.28 - 1.0;
+                scale = 0.28 + 0.72 * (1.0 + 2.2 * v * v * v + 1.2 * v * v);
+            } else {
+                shown = target;
+                began = None;
+            }
+        }
+        None => shown = target,
+    }
+    HUD_GLYPH.set((shown, target, began));
+    (recent, shown, scale)
+}
+
 fn hud_text_zone(ui: &mut Ui, pk: &Peek, zone: Rect) {
     if pk.key == Some("osd-volume") {
         HUD_TEXT.with(|z| z.set(Some(zone)));
@@ -5001,7 +5677,12 @@ fn draw_hud(ui: &mut Ui, body: Rect, pk: &Peek, frac: f32, color: Color, text: O
             let charging = text.is_some_and(|t| t.starts_with("Charging") || t.starts_with("Fully"));
             crate::alcove::battery_glyph(ui, Rect::centered(body.cx(), dial_cy - 12.0, 38.0, 20.0), frac, charging);
         } else {
-            ui.p.icon(pk.icon, ir, fill.lerp(Color::white(1.0), 0.2));
+            crate::alcove::hud_icon(
+                ui,
+                pk.icon,
+                Rect::centered(ir.cx(), ir.cy(), ir.w * 0.78, ir.h * 0.78),
+                fill.lerp(Color::white(1.0), 0.2),
+            );
         }
         // the value sits inside the ring, clear of the soft blur along the bottom edge
         let pct = format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0);
@@ -5038,38 +5719,99 @@ fn draw_hud(ui: &mut Ui, body: Rect, pk: &Peek, frac: f32, color: Color, text: O
             Color::white(0.97)
         };
         // laid out on a fixed-width frame, so it never squeezes while the notch is still widening
-        let cw = 350.0_f32.min(ui.cfg.appearance.expanded_width);
+        let cw = 376.0_f32.min(ui.cfg.appearance.expanded_width);
         let frame = Rect::centered(body.cx(), body.cy(), cw, body.h);
         let a0 = ui.p.alpha;
         ui.p.alpha = a0 * smoothstep(0.75, 1.0, body.w / cw);
         ui.p.push_clip(body);
-        let ir = Rect::new(frame.x + pad, body.cy() - 12.0, 24.0, 24.0);
+        let ir = Rect::new(frame.x + 24.0, body.cy() - 11.0, 22.0, 22.0);
         let level = ui.glide(gkey("alcove-hud", 0), frac.clamp(0.0, 1.0));
-        // the name of the thing at the left; the bar and its number at the right
-        let label = if hint {
-            "Switch output"
-        } else {
-            match pk.key {
-                Some("osd-volume") => "Volume",
-                Some("osd-brightness") => "Brightness",
-                _ => text.map(|t| t.split(" \u{b7} ").next().unwrap_or(t)).unwrap_or("Battery"),
-            }
-        };
-        let ls = TextStyle::new(13.5, Color::white(0.7)).semibold();
-        ui.p.text(label, Rect::new(frame.x + pad, ir.y, 120.0, ir.h), &ls);
-        let num = format!("{:.0}", frac.clamp(0.0, 1.0) * 100.0);
-        let ns = TextStyle::new(13.0, Color::white(0.92)).medium().display().right();
-        let nw = 30.0;
-        let nx = frame.right() - pad - nw;
-        let bar = Rect::new(nx - 10.0 - 120.0, ir.cy() - 3.0, 120.0, 6.0);
-        let rr = bar.h * 0.36;
-        ui.p.fill_rounded(bar, rr, Color::white(0.14));
         let lv = level.clamp(0.0, 1.0);
-        if lv > 0.0 {
-            ui.p.fill_rounded(Rect::new(bar.x, bar.y, (bar.w * lv).max(bar.h), bar.h), rr, fill);
+        let battery = pk.key == Some("battery");
+        let bright = pk.icon == Icon::Brightness;
+        let silent = pk.icon == Icon::Mute || (pk.icon == Icon::Volume && frac < 0.005);
+        let low = bright && frac < 0.005;
+        // which glyph is due: the speaker's waves follow the level, the sun has its own steps
+        let band = i32::from(frac >= 0.34) + i32::from(frac >= 0.67);
+        let variant: i32 = if silent {
+            -1
+        } else if low {
+            9
+        } else if pk.icon == Icon::Volume {
+            1 + band
+        } else if bright {
+            10 + band
+        } else {
+            100
+        };
+        let (recent, shown, pop) = hud_motion(ui.now, frac, variant);
+        if recent || pop < 1.0 {
+            ui.animate();
         }
-        ui.roll_number(Rect::new(nx, ir.y, nw, ir.h), roll_key(pk), &num, "", &ns);
-        hud_text_zone(ui, pk, Rect::new(bar.x - 8.0, ir.y - 4.0, bar.w + nw + 26.0, ir.h + 8.0));
+        // the icon starts as a tiny dot while the notch opens, and shrinks and regrows when its glyph changes
+        let k = (0.25 + 0.75 * smoothstep(0.55, 1.0, body.w / cw)) * pop;
+        let ic = Rect::centered(ir.cx(), ir.cy(), ir.w * k, ir.h * k);
+        let ink = if silent || low { palette::RED } else { Color::white(0.95) };
+        if hint {
+            let ls = TextStyle::new(13.5, Color::white(0.7)).semibold();
+            ui.p.text("Switch output", Rect::new(frame.x + pad, ir.y, 120.0, ir.h), &ls);
+        } else if battery {
+            let charging = text.is_some_and(|t| t.starts_with("Charging") || t.starts_with("Fully"));
+            crate::alcove::battery_glyph(
+                ui,
+                Rect::centered(ir.cx() + 1.0, ir.cy(), 25.0 * k, 13.0 * k),
+                frac,
+                charging,
+            );
+        } else if bright {
+            crate::alcove::hud_icon(ui, Icon::Brightness, ic, ink);
+        } else if pk.icon == Icon::Volume || pk.icon == Icon::Mute {
+            let waves = if shown == -1 {
+                -1
+            } else if (1..=3).contains(&shown) {
+                shown
+            } else {
+                3
+            };
+            crate::alcove::speaker_glyph(ui, ic, ink, waves);
+        } else {
+            crate::alcove::hud_icon(ui, pk.icon, ic, ink);
+        }
+        // one long capsule: fat while the level is moving or the pointer is over it, slim when it rests
+        let bar_x = frame.x + 72.0;
+        let bar_w = frame.right() - 24.0 - bar_x;
+        let hover = ui.hovered(Rect::new(bar_x - 6.0, body.y, bar_w + 12.0, body.h));
+        let thick = if recent || hover {
+            12.0
+        } else if silent {
+            5.0
+        } else {
+            6.5
+        };
+        let th = ui.glide(gkey("hud-bar", 0), thick);
+        let bar = Rect::new(bar_x, ir.cy() - th * 0.5, bar_w, th);
+        let rr = th * 0.5;
+        ui.p.fill_rounded(bar, rr, Color::white(if silent { 0.10 } else { 0.15 }));
+        if !silent && (lv > 0.0 || bright) {
+            let fw = (bar.w * lv).max(bar.h);
+            // the front end turns round only as the level reaches 100, over a short glide
+            let cap = ui.glide(gkey("hud-cap", 0), if lv >= 0.995 { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
+            if cap >= 0.995 && lv >= 0.995 {
+                ui.p.fill_rounded(Rect::new(bar.x, bar.y, bar.w, bar.h), rr, fill);
+            } else {
+                let rc = rr * cap;
+                ui.p.push_clip(Rect::new(bar.x, bar.y, rr, bar.h));
+                ui.p.fill_rounded(Rect::new(bar.x, bar.y, bar.h, bar.h), rr, fill);
+                ui.p.pop_clip();
+                ui.p.fill_rect(Rect::new(bar.x + rr, bar.y, (fw - rr - rc).max(0.0), bar.h), fill);
+                if rc > 0.3 {
+                    ui.p.push_clip(Rect::new(bar.x + fw - rc, bar.y, rc, bar.h));
+                    ui.p.fill_rounded(Rect::new(bar.x + fw - 2.0 * rc, bar.y, 2.0 * rc, bar.h), rc, fill);
+                    ui.p.pop_clip();
+                }
+            }
+        }
+        hud_text_zone(ui, pk, bar.expand(10.0));
         ui.p.pop_clip();
         ui.p.alpha = a0;
         return;
@@ -5217,6 +5959,13 @@ fn bt_pill(p: &Peek) -> bool {
     crate::ui::look_alcove() && p.key == Some("bluetooth") && !p.is_hud() && !p.scan
 }
 
+/// The size of the wide Bluetooth pill (width, height): about 3.9 times as wide as it is tall,
+/// as tall as 2.6 notches.
+fn bt_pill_size(cfg: &Config) -> (f32, f32) {
+    let h = (cfg.appearance.notch_height * 2.6).max(76.0);
+    ((h * 3.9).clamp(300.0, cfg.appearance.expanded_width), h)
+}
+
 /// Caps lock and the other lock keys, the microphone, and USB drives (Alcove look): no bar,
 /// just the name at the left and the state at the right.
 fn status_pill(p: &Peek) -> bool {
@@ -5224,121 +5973,237 @@ fn status_pill(p: &Peek) -> bool {
 }
 
 fn draw_status_pill(ui: &mut Ui, body: Rect, pk: &Peek) {
-    let (label, value, on): (String, &str, bool) = match pk.key {
+    // 293: icons only, all white: caps lock, microphone, USB drive (a slash through the icon when off)
+    let (icon, on) = match pk.key {
         Some("locks") => {
             let text = match &pk.trailing {
                 Trailing::Level { text: Some(t), .. } => t.as_str(),
                 _ => "",
             };
-            let mut it = text.splitn(2, " \u{b7} ");
-            let l = it.next().unwrap_or("").to_string();
-            let on = it.next() == Some("On");
-            (l, if on { "On" } else { "Off" }, on)
+            let icon = if text.starts_with("Caps") { Icon::CapsLock } else { Icon::Keyboard };
+            (icon, text.split(" \u{b7} ").nth(1) == Some("On"))
         }
-        Some("osd-mic") => {
-            let muted = pk.subtitle == "Muted";
-            ("Microphone".to_string(), if muted { "Muted" } else { "Unmuted" }, !muted)
-        }
-        _ => {
-            let up = pk.title == "Drive connected";
-            let d = pk.subtitle.trim_end_matches('\\');
-            let l = if d.is_empty() { "USB drive".to_string() } else { format!("USB drive {d}") };
-            (l, if up { "Connected" } else { "Disconnected" }, up)
-        }
+        Some("osd-mic") => (Icon::Mic, pk.subtitle != "Muted"),
+        _ => (Icon::Package, pk.title == "Drive connected"),
     };
-    let cw = 300.0_f32.min(ui.cfg.appearance.expanded_width);
+    let cw = STATUS_W.min(ui.cfg.appearance.expanded_width);
     let frame = Rect::centered(body.cx(), body.cy(), cw, body.h);
     let a0 = ui.p.alpha;
     ui.p.alpha = a0 * smoothstep(0.75, 1.0, body.w / cw);
     ui.p.push_clip(body);
-    let r = Rect::new(frame.x + 24.0, body.cy() - 12.0, cw - 48.0, 24.0);
-    ui.p.text(&label, r, &TextStyle::new(13.5, Color::white(0.7)).semibold());
-    let vc = if on { Color::white(0.95) } else { Color::white(0.55) };
-    ui.p.text(value, r, &TextStyle::new(13.5, vc).semibold().right());
+    let ir = Rect::new(frame.x + 24.0, body.cy() - 11.0, 22.0, 22.0);
+    let c = Color::white(if on { 0.96 } else { 0.62 });
+    crate::alcove::hud_icon(ui, icon, ir, c);
+    if !on {
+        ui.p.line(ir.x + 2.0, ir.y + 2.0, ir.right() - 2.0, ir.bottom() - 2.0, 4.6, Color::black(0.95));
+        ui.p.line(ir.x + 2.0, ir.y + 2.0, ir.right() - 2.0, ir.bottom() - 2.0, 2.0, c);
+    }
+    // the state at the right: a solid dot when on, an empty ring when off
+    let (dx, dy) = (frame.right() - 30.0, body.cy());
+    if on {
+        ui.p.fill_circle(dx, dy, 5.0, Color::white(0.96));
+    } else {
+        ui.p.stroke_circle(dx, dy, 4.5, 1.8, Color::white(0.45));
+    }
     ui.p.pop_clip();
     ui.p.alpha = a0;
 }
 
-/// A pair of earbuds seen from the front that turns about its vertical axis: both buds orbit
-/// the axis (the nearer one is drawn last) and each carries its stem and its nozzle round with it.
-fn airpods(ui: &mut Ui, cx: f32, cy: f32, turn: f32, k: f32) {
-    let (sn, cs) = turn.sin_cos();
-    let (d, n) = (4.2f32, 3.2f32);
-    let mut order = [(-1.0f32, sn * d), (1.0, -sn * d)];
-    if order[0].1 > order[1].1 {
-        order.swap(0, 1);
-    }
-    for (sx, z) in order {
-        let zn = ((z / d) + 1.0) * 0.5;
-        let c = Color::white(k * (0.70 + 0.28 * zn));
-        let x = cx + sx * d * cs;
-        let (hy, hr) = (cy - 1.8, 3.6);
-        // the nozzle faces the other bud; once the pair has turned it can be hidden behind the head
-        let nz = sx * n * sn;
-        let nozzle = |ui: &mut Ui| ui.p.fill_circle(x - sx * n * cs, cy - 1.2, 1.9, Color::white(k * (0.60 + 0.2 * zn)));
-        if nz < 0.0 {
-            nozzle(ui);
-        }
-        let sxs = x + sx * 1.4 * cs;
-        ui.p.fill_rounded(Rect::new(sxs - 1.3, hy, 2.6, 7.3), 1.3, c);
-        ui.p.fill_circle(x, hy, hr, c);
-        if nz >= 0.0 {
-            nozzle(ui);
-        }
+/// AirPods, for anything about sound going to headphones: the 3D case open over the buds, filling `r` (the flat
+/// buds stand in until the 3D pictures are ready). `k` is its brightness.
+pub(crate) fn airpods_art(ui: &mut Ui, r: Rect, k: f32) {
+    if !draw_pods3d(ui, r.cx(), r.cy(), 1.0, r.h, k) {
+        airpods(ui, r.cx(), r.cy(), 0.5, r.h * 0.53, k);
     }
 }
 
-/// Earbuds (or the device's icon) at the left, a mint battery ring at the right, no text.
-/// `t` runs 0..1 over the peek.
+/// AirPods Pro, drawn solid (no see-through): two buds side by side, both facing the same way, that
+/// turn together about the vertical axis. Each bud is a round head with a silicone tip pointing
+/// forward (the dark mesh shows when it faces us), a short stem and the little vent on top. The bud
+/// further back is drawn first and a touch greyer, and every part has a thin black edge so the two
+/// read apart where they overlap. `size` is the height of a bud in px, `k` its brightness.
+fn airpods(ui: &mut Ui, cx: f32, cy: f32, turn: f32, size: f32, k: f32) {
+    let u = size / 3.0;
+    let (sn, cs) = turn.sin_cos();
+    let mut buds =
+        [(-0.85f32, 0.0f32), (0.85, -0.12)].map(|(ox, oy)| (-ox * sn, cx + ox * u * cs, cy - 0.48 * u + oy * u));
+    buds.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (i, &(_, x, y)) in buds.iter().enumerate() {
+        pod(ui, x, y, u, cs, k * if i == 0 { 0.93 } else { 1.0 });
+    }
+}
+
+/// The AirPods Pro case from the 3D model (see `pods3d`) at `step` (0..1) of its animation: closed and
+/// tumbling at 0, open over the buds at 1. The two nearest steps are blended so it moves smoothly.
+/// `size` is the height of the picture in px. False until the steps are ready (the flat drawing
+/// stands in for that first moment).
+fn draw_pods3d(ui: &mut Ui, cx: f32, cy: f32, step: f32, size: f32, k: f32) -> bool {
+    use crate::pods3d::{views, H, W};
+    let Some(v) = views() else { return false };
+    let n = v.len();
+    if n == 0 {
+        return false;
+    }
+    let pos = step.clamp(0.0, 1.0) * (n - 1) as f32;
+    let i0 = (pos.floor() as usize).min(n - 1);
+    let i1 = (i0 + 1).min(n - 1);
+    let f = pos - i0 as f32;
+    let r = Rect::centered(cx, cy, size * W as f32 / H as f32, size);
+    ui.p.image(&v[i0], r, 0.0, k);
+    if f > 0.01 && i1 != i0 {
+        ui.p.image(&v[i1], r, 0.0, k * f);
+    }
+    true
+}
+
+fn pod_ellipse(x: f32, y: f32, rx: f32, ry: f32) -> [(f32, f32); 32] {
+    std::array::from_fn(|i| {
+        let a = std::f32::consts::TAU * i as f32 / 32.0;
+        (x + rx * a.cos(), y + ry * a.sin())
+    })
+}
+
+fn pod_capsule(x0: f32, y0: f32, x1: f32, y1: f32, w: f32) -> [(f32, f32); 22] {
+    let ang = (y1 - y0).atan2(x1 - x0);
+    let r = w * 0.5;
+    std::array::from_fn(|i| {
+        let (px, py, a) = if i < 11 {
+            (x1, y1, ang - std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 10.0)
+        } else {
+            (x0, y0, ang + std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i - 11) as f32 / 10.0)
+        };
+        (px + r * a.cos(), py + r * a.sin())
+    })
+}
+
+/// One bud with its head at (`cx`, `cy`), `u` px to a unit. `f` is how much it faces sideways (1: tip to
+/// the right, -1: seen from the other side, 0: edge on).
+fn pod(ui: &mut Ui, cx: f32, cy: f32, u: f32, f: f32, k: f32) {
+    let g = f.abs().max(0.45) * if f >= 0.0 { 1.0 } else { -1.0 };
+    let grey = |v: f32| Color::rgba(v * k, v * k, (v + 0.01).min(1.0) * k, 1.0);
+    let fill = |ui: &mut Ui, pts: &[(f32, f32)], c: Color| {
+        let geo = ui.p.path(|b| {
+            b.move_to(cx + pts[0].0 * u * g, cy + pts[0].1 * u);
+            for &(x, y) in &pts[1..] {
+                b.line_to(cx + x * u * g, cy + y * u);
+            }
+            b.close();
+        });
+        if let Some(geo) = geo {
+            ui.p.fill_geometry(&geo, c);
+        }
+    };
+    let edge = Color::rgba(0.0, 0.0, 0.0, 1.0);
+    let o = 0.07;
+    let stem = |gr: f32| pod_capsule(-0.42, 0.35, -0.55, 1.95, 0.6 + 2.0 * gr);
+    let tip = |gr: f32| pod_ellipse(0.92, 0.22, 0.46 + gr, 0.5 + gr);
+    let head = |gr: f32| pod_ellipse(0.0, 0.0, 1.0 + gr, 0.93 + gr);
+    let front = f >= 0.0;
+    // black edges first (behind everything of this bud), then the parts, back to front
+    if !front {
+        fill(ui, &tip(o), edge);
+    }
+    fill(ui, &stem(o), edge);
+    fill(ui, &head(o), edge);
+    if front {
+        fill(ui, &tip(o), edge);
+    }
+    let draw_tip = |ui: &mut Ui| {
+        fill(ui, &tip(0.0), grey(0.80));
+        fill(ui, &pod_ellipse(0.9, 0.2, 0.38, 0.42), grey(0.89));
+        if front && g.abs() > 0.6 {
+            fill(ui, &pod_ellipse(0.98, 0.24, 0.18, 0.2), Color::rgba(0.13, 0.13, 0.15, 1.0));
+        }
+    };
+    if !front {
+        draw_tip(ui);
+    }
+    // the stem and the head: a soft grey rim with the white face over it, so they look round
+    fill(ui, &stem(0.0), grey(0.86));
+    fill(ui, &pod_capsule(-0.48, 0.35, -0.6, 1.88, 0.4), grey(0.97));
+    fill(ui, &head(0.0), grey(0.86));
+    fill(ui, &pod_ellipse(-0.1, -0.08, 0.86, 0.8), grey(0.97));
+    fill(ui, &pod_capsule(-0.62, -0.42, -0.3, -0.66, 0.13), Color::rgba(0.28, 0.28, 0.30, 1.0));
+    if front {
+        draw_tip(ui);
+    }
+}
+
+/// A device connecting or leaving, in the Alcove look: one wide stadium pill with the earbuds
+/// (turning once) at the left, "Connected" over the name, and the battery in a green ring with its
+/// number at the right. Everything is laid out in proportion to the pill's height and on a fixed
+/// frame, so nothing squeezes while the pill is still growing. `t` runs 0..1 over the peek.
 fn draw_bt_pill(ui: &mut Ui, body: Rect, pk: &Peek, t: f32) {
     let alpha = ui.p.alpha;
     let gone = pk.subtitle == "Disconnected";
-    let cw = (ui.cfg.appearance.notch_width + 40.0).max(220.0).min(ui.cfg.appearance.expanded_width);
-    let frame = Rect::centered(body.cx(), body.cy(), cw, body.h);
-    let show = smoothstep(0.75, 1.0, body.w / cw) * (1.0 - smoothstep(0.90, 1.0, t));
-    let pop = smoothstep(0.0, 0.2, t);
-    let cy = body.cy();
-    let cx = frame.x + 20.0;
+    let (cw, h) = bt_pill_size(ui.cfg);
+    let frame = Rect::new(body.cx() - cw * 0.5, body.y, cw, h);
+    let grown = smoothstep(0.7, 1.0, (body.w / cw).min(body.h / h));
+    let show = grown * (1.0 - smoothstep(0.90, 1.0, t));
+    let cy = frame.cy();
+    let u = h / 150.0;
     let lower = pk.title.to_lowercase();
     let buds = matches!(pk.icon, Icon::Headphones)
         || ["airpods", "pods", "buds", "earbud", "earphone"].iter().any(|k| lower.contains(k));
+    let green = Color::hex(0x34C759);
 
     ui.p.push_clip(body);
     ui.p.alpha = alpha * show;
-    if buds && gone {
-        // spinning while they fall: slow at first, then faster, out through the bottom edge
-        let v = ((t - 0.28) / 0.5).clamp(0.0, 1.0);
-        let turn = std::f32::consts::TAU * 0.9 * smoothstep(0.0, 0.8, t);
-        airpods(ui, cx, cy + 30.0 * v * v, turn, 1.0);
-    } else if buds {
-        let turn = std::f32::consts::PI * smoothstep(0.12, 0.62, t);
-        airpods(ui, cx, cy, turn, 1.0);
+    // the earbuds, turning once while the pill is up
+    let icx = frame.x + h * 0.66;
+    let dim = if gone { 0.5 } else { 1.0 };
+    if buds {
+        let turn = std::f32::consts::TAU * smoothstep(0.06, 0.94, t);
+        // connecting: the case tumbles in and opens over the buds; leaving: the same, backwards
+        let run = smoothstep(0.04, 0.80, t);
+        let step = if gone { 1.0 - run } else { run };
+        if !draw_pods3d(ui, icx, cy, step, h * 0.86, 1.0) {
+            airpods(ui, icx, cy, turn, h * 0.46, dim);
+        }
     } else {
-        let k = 0.85 + 0.15 * pop;
-        let tone = if gone { Color::white(0.45) } else { Color::white(0.97) };
-        ui.p.icon(pk.icon, Rect::centered(cx, cy, 20.0 * k, 20.0 * k), tone);
-    }
-    if gone && !buds {
-        ui.p.line(cx - 8.0, cy + 7.0, cx + 8.0, cy - 7.0, 1.8, Color::white(0.7));
+        let tone = Color::white(0.97 * dim);
+        crate::alcove::hud_icon(ui, pk.icon, Rect::centered(icx, cy, h * 0.34, h * 0.34), tone);
+        if gone {
+            let r = h * 0.12;
+            ui.p.line(icx - r, cy + r, icx + r, cy - r, 1.8, Color::white(0.7));
+        }
     }
 
-    // the battery ring, filling as it appears (a full ring when the device reports no level)
-    let rx = frame.right() - 20.0;
+    // "Connected" over the name
+    let tx = frame.x + h * 1.2;
+    let rr = 31.0 * u;
+    let rx = frame.right() - 55.0 * u;
+    let room = (rx - rr - 14.0 * u - tx).max(40.0);
+    let state = pk.subtitle.split(" \u{b7} ").next().unwrap_or("");
+    let s1 = TextStyle::new(24.0 * u, Color::white(0.88)).medium();
+    let s2 = TextStyle::new(29.0 * u, Color::white(0.98)).semibold();
+    let l1 = fit_text(ui, state.to_string(), &s1, room);
+    let l2 = fit_text(ui, pk.title.to_string(), &s2, room);
+    ui.p.text(&l1, Rect::new(tx, cy - 0.07 * h - 0.1 * h, room, 0.2 * h), &s1);
+    ui.p.text(&l2, Rect::new(tx, cy + 0.145 * h - 0.1 * h, room, 0.2 * h), &s2);
+
+    // the battery: a green ring that fills as it appears, with the number rolling inside
     let appear = smoothstep(0.08, 0.40, t);
-    let mint = Color::hex(0x7BF3A6);
+    let lw = 4.4 * u;
+    let level = match &pk.trailing {
+        Trailing::Battery { level, .. } => Some(level.clamp(0.0, 1.0)),
+        _ => None,
+    };
     ui.p.alpha = alpha * show * appear;
-    ui.p.stroke_circle(rx, cy, 6.2, 2.2, mint.with_a(0.22));
+    ui.p.stroke_circle(rx, cy, rr, lw, if gone { Color::white(0.14) } else { green.with_a(0.24) });
     if !gone {
-        let lv = match &pk.trailing {
-            Trailing::Battery { level, .. } => ui.glide(gkey("bt-ring", 0), level.clamp(0.0, 1.0)),
-            _ => 1.0,
-        };
-        ui.p.arc(rx, cy, 6.2, 0.0, dial_sweep(ui.cfg, (lv * appear).min(0.999)), 2.2, mint);
+        let lv = ui.glide(gkey("bt-ring", 0), level.unwrap_or(1.0));
+        ui.p.arc(rx, cy, rr, 0.0, dial_sweep(ui.cfg, (lv * appear).min(0.999)), lw, green);
+        if level.is_some() {
+            let digits = format!("{:.0}", lv * 100.0);
+            let ns = TextStyle::new(24.0 * u, Color::white(0.98)).semibold().display().center();
+            ui.roll_number(Rect::centered(rx, cy, rr * 2.0, rr * 2.0), gkey("bt-num", 0), &digits, "", &ns);
+        }
     }
     ui.p.pop_clip();
 
     ui.p.alpha = alpha;
-    if t < 0.9 {
+    if t < 0.95 {
         ui.animate();
     }
 }
@@ -5718,7 +6583,8 @@ fn draw_peek(ui: &mut Ui, body: Rect, pk: &Peek, left: f32, swap: Option<(f32, &
     // text peeks carry a rail of ticks along the bottom that drains while the peek is up
     let rail = !pk.is_compact() && !crate::ui::look_alcove();
     let room = band_room(ui.cfg);
-    let inner = Rect::new(body.x + 22.0, body.y + 8.0, body.w - 44.0, body.h - 16.0 - room - if rail { 12.0 } else { 0.0 });
+    let inner =
+        Rect::new(body.x + 22.0, body.y + 8.0, body.w - 44.0, body.h - 16.0 - room - if rail { 12.0 } else { 0.0 });
     if rail {
         let c = pk.accent.lerp(Color::white(1.0), 0.35);
         ui.ticks(Rect::new(body.x + 26.0, body.bottom() - 17.0, body.w - 52.0, 6.0), left, c);
@@ -5757,9 +6623,11 @@ fn draw_peek_content(ui: &mut Ui, inner: Rect, pk: &Peek) {
             if crate::ui::look_alcove() {
                 // a round tint of the accent with the icon inside
                 ui.p.fill_circle(ir.cx(), ir.cy(), is * 0.62, pk.accent.with_a(0.24));
-                ui.p.icon(pk.icon, ir.inset(is * 0.06), pk.accent.lerp(Color::white(1.0), 0.25));
+                crate::alcove::hud_icon(ui, pk.icon, ir.inset(is * 0.06), pk.accent.lerp(Color::white(1.0), 0.25));
+            } else if pk.icon == Icon::Headphones {
+                airpods_art(ui, ir.inset(-is * 0.15), 1.0);
             } else {
-                ui.p.icon(pk.icon, ir.inset(is * 0.04), Color::white(0.96))
+                crate::alcove::hud_icon(ui, pk.icon, ir.inset(is * 0.04), Color::white(0.96))
             }
         }
     }
@@ -5911,13 +6779,6 @@ fn draw_expanded_core(
         let hy = full.y + (HEADER_H - ts) * 0.5 - 2.0;
         let mut x = full.x + PAD;
         // bare icons; the open tab is bright with a short lit beam under it
-        let tab_style = |selected: bool| ButtonStyle {
-            fg: if selected { Color::white(1.0) } else { Color::white(0.50) },
-            bg: Color::white(0.0),
-            hover_bg: Color::white(0.0),
-            radius: 999.0,
-            icon_scale: 0.54,
-        };
         let avail = full.w - 2.0 * PAD - 200.0;
         let tab = ((avail + 4.0) / tabs.len().max(1) as f32 - 4.0).clamp(22.0, ts);
         for (id, icon, _title) in tabs {
@@ -5957,18 +6818,8 @@ fn draw_expanded_core(
                 WHEEL_FLIP.with(|c| c.set(Some(Instant::now())));
             }
         }
-        // status (right): the settings gear sits at the far end, next to the battery
+        // status (right): the battery and the other readings
         let mut rx = full.right() - PAD;
-        if modules.iter().enumerate().any(|(i, m)| started[i] && m.id() == "settings") {
-            let g = Rect::new(rx - ts, hy, ts, ts);
-            if ui.icon_button(g, Icon::Settings, tab_style(page == "settings")) {
-                ui.fx.open_page = Some("settings");
-            }
-            if page == "settings" {
-                ui.underline(Rect::new(g.cx() - ts * 0.31, hy + ts + 1.0, ts * 0.62, 3.0), Color::white(0.9));
-            }
-            rx = g.x - 12.0;
-        }
         for ind in indicators.iter().rev() {
             if let Some((level, charging)) = ind.battery {
                 let pct = format!("{:.0}%", level * 100.0);
@@ -6046,7 +6897,8 @@ fn draw_expanded_core(
         }
         ui.p.alpha = base * new_l.alpha;
         ui.interactive = false;
-        ui.p.snapshot_blurred(new, 0.0, 0.0, 1.0);
+        let ps = page_scale(t_in - 0.03 * ui.cfg.appearance.page_time);
+        ui.p.snapshot_blurred_scaled(new, ps, 0.0, 0.0, 1.0);
         ui.p.alpha = base;
         ui.interactive = was_interactive && t_in > 0.27 * PAGE_T * ui.cfg.appearance.page_time;
         ui.p.pop_clip();
@@ -6105,7 +6957,7 @@ fn draw_expanded_core(
             // Alcove: the new page rises into place from a little larger and further down, goes a
             // touch past and settles, a soft blur clearing as it lands
             Some((_, new)) if al => {
-                let c = 0.6_f32;
+                let c = 0.0_f32;
                 let back = 1.0 + (c + 1.0) * (u - 1.0).powi(3) + c * (u - 1.0).powi(2);
                 let k = 1.0 - back;
                 snapshot_depth(ui, new, 1.0 + 0.04 * k, dir * slide * 1.2 * k, 0.8 * k.max(0.0));
@@ -6677,7 +7529,6 @@ mod calendar_tests {
         assert_eq!(weekday_of(days_from_civil(2026, 10, 26)), 1);
     }
 }
-
 
 /// Alcove music: the clear space between the notch and each of its two side bubbles.
 const SPLIT_GAP: f32 = 14.0;
