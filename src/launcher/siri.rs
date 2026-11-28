@@ -47,6 +47,8 @@ const HEAD: f32 = 58.0;
 const FOOT: f32 = 84.0;
 /// The row of file chips over the box, when there are files.
 const CHIPS: f32 = 44.0;
+/// The height of the pictures that go with an answer.
+const PIC_H: f32 = 104.0;
 
 /// One question and its answer.
 struct Turn {
@@ -111,6 +113,8 @@ struct Win {
     /// Where the launcher's card was (the window grows out of it, in its own dips), and when that began.
     from: Option<Rect>,
     grow_at: Instant,
+    /// The newest answer wiping in: its turn and when it began.
+    reveal: Option<(usize, Instant)>,
 }
 
 thread_local! {
@@ -195,7 +199,7 @@ pub fn open(
     let from = grow
         .filter(|r| r[2] > 8 && r[3] > 8)
         .map(|r| Rect::new((r[0] - x) as f32 / sc, (r[1] - y) as f32 / sc, r[2] as f32 / sc, r[3] as f32 / sc));
-    let Ok(host) = Host::new_shared(hwnd, gfx, px.max(8), py.max(8), comp.clone()) else {
+    let Ok(mut host) = Host::new_shared(hwnd, gfx, px.max(8), py.max(8), comp.clone()) else {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -207,6 +211,7 @@ pub fn open(
         }
         return;
     };
+    host.renew_glass(false);
     let mut win = Win {
         hwnd,
         host,
@@ -232,6 +237,7 @@ pub fn open(
         search: false,
         from,
         grow_at: Instant::now(),
+        reveal: None,
     };
     if chats {
         win.show_list();
@@ -305,6 +311,16 @@ fn create_window(x: i32, y: i32, w: i32, h: i32) -> windows::core::Result<HWND> 
         );
         let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as _, 4);
+        // Windows is told that this window shows its blur behind it (without this its glass had no blur at all), and
+        // the glass's live picture leaves the window out
+        let on = windows::core::BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_USE_HOSTBACKDROPBRUSH,
+            &on as *const _ as _,
+            4,
+        );
+        crate::glasscap::hide_from_capture(hwnd);
         Ok(hwnd)
     }
 }
@@ -366,10 +382,20 @@ impl Win {
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.pt(lp);
+                if S_SCREEN_BTN.with(|b| b.get()).is_some_and(|r| r.contains(x, y)) {
+                    let mut wr = windows::Win32::Foundation::RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect(self.hwnd, &mut wr);
+                    }
+                    super::screen_btn_press((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
+                    self.draw(gfx);
+                    return (Some(LRESULT(0)), false);
+                }
                 if self.hot.close.is_some_and(|r| r.contains(x, y)) {
                     return (Some(LRESULT(0)), true);
                 }
                 if self.hot.back.is_some_and(|r| r.contains(x, y)) {
+                    super::btn_fire("s-back");
                     if self.list.is_some() {
                         self.list = None;
                         self.search = false;
@@ -382,6 +408,7 @@ impl Win {
                     return (Some(LRESULT(0)), false);
                 }
                 if self.list.is_some() && self.hot.search.is_some_and(|r| r.contains(x, y)) {
+                    super::btn_fire("s-search");
                     self.search = !self.search;
                     self.input.clear();
                     self.scroll = 0.0;
@@ -389,6 +416,7 @@ impl Win {
                     return (Some(LRESULT(0)), false);
                 }
                 if self.list.is_some() && self.hot.compose.is_some_and(|r| r.contains(x, y)) {
+                    super::btn_fire("s-new");
                     self.fresh();
                     self.search = false;
                     self.input.clear();
@@ -516,7 +544,7 @@ impl Win {
             }
             WM_TIMER if wp.0 == T_BEAT => {
                 // the caret pulses; the dots turn faster while an answer is awaited
-                let want_fast = self.pending.is_some();
+                let want_fast = self.pending.is_some() || self.animating();
                 if want_fast != self.fast {
                     self.fast = want_fast;
                     unsafe {
@@ -529,6 +557,16 @@ impl Win {
             WM_CLOSE => (Some(LRESULT(0)), true),
             _ => (None, false),
         }
+    }
+
+    /// Is something moving that needs frames: the newest answer wiping in, or its pictures on their way.
+    fn animating(&self) -> bool {
+        let wiping = self.reveal.is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 2.6);
+        // (and the round buttons turning into lenses, or doing their little animations)
+        let lens_in = S_LENS_K.with(|c| c.get().0 < 1.0) && S_LENS.with(|l| !l.borrow().is_empty());
+        let wiping = wiping || lens_in || super::btn_moving();
+        let loading = self.turns.last().is_some_and(|t| super::pic_tags(&t.a).iter().any(|g| super::pic_loading(g)));
+        wiping || loading
     }
 
     fn pt(&self, lp: LPARAM) -> (f32, f32) {
@@ -709,6 +747,7 @@ impl Win {
             }
             (sh.text.clone(), sh.done, sh.err.clone())
         };
+        let mut revealed = false;
         if let Some(t) = self.turns.last_mut() {
             match err {
                 Some(e) => {
@@ -720,9 +759,13 @@ impl Win {
                     t.a = text;
                     if done {
                         self.pending = None;
+                        revealed = !t.a.is_empty();
                     }
                 }
             }
+        }
+        if revealed {
+            self.reveal = Some((self.turns.len().saturating_sub(1), Instant::now()));
         }
         if self.pending.is_none() {
             self.keep();
@@ -757,6 +800,38 @@ impl Win {
             _ => Rect::new(0.0, 0.0, w, h),
         };
         let body_r = 30.0 + (RADIUS - 30.0) * gt;
+        // the live blur behind the glass (the launcher's glass), seen where the black fades out
+        let own: u8 = if crate::glasscap::launcher_blur() > 0.0 { 4 } else { 0 };
+        // the round buttons are lenses of clear glass (a very light blur of their own, bent at the edge, and white light on
+        // the rim) once the window has grown
+        let mut lens: Vec<(Rect, f32)> = Vec::new();
+        if gt >= 0.999 {
+            let listing = self.list.is_some();
+            if !listing || !self.turns.is_empty() {
+                lens.push((Rect::centered(34.0, 30.0, 36.0, 36.0), 18.0));
+            }
+            lens.push((Rect::centered(w - 34.0, 30.0, 36.0, 36.0), 18.0));
+            if listing {
+                lens.push((Rect::centered(44.0, h - 42.0, 48.0, 48.0), 24.0));
+                lens.push((Rect::centered(w - 44.0, h - 42.0, 48.0, 48.0), 24.0));
+            }
+        }
+        let (lens_k, _) = s_lens_step(!lens.is_empty());
+        S_LENS.with(|l| {
+            let mut l = l.borrow_mut();
+            l.clear();
+            for (r, rad) in &lens {
+                l.push((r.cx(), r.cy(), *rad, lens_k));
+            }
+        });
+        let mut styles = vec![own];
+        let mut pieces = vec![(Rect::new(body.x * sc, body.y * sc, body.w * sc, body.h * sc), body_r * sc, 1.0)];
+        for (r, rad) in &lens {
+            pieces.push((Rect::new(r.x * sc, r.y * sc, r.w * sc, r.h * sc), rad * sc, 1.0));
+            styles.push(6);
+        }
+        self.host.set_glass_styles(&styles);
+        self.host.set_glass(&pieces);
         // the contents come in once the glass has mostly grown
         let ca = ((gt - 0.35) / 0.5).clamp(0.0, 1.0);
         let ca = ca * ca * (3.0 - 2.0 * ca);
@@ -765,20 +840,39 @@ impl Win {
         let mut max_scroll = self.max_scroll;
         let mut scroll = self.scroll;
         let shown = self.shown();
+        for t in self.turns.iter().rev().take(6) {
+            for g in super::pic_tags(&t.a) {
+                super::pic_request(&g, self.hwnd);
+            }
+        }
+        let pics = self
+            .turns
+            .iter()
+            .map(|t| super::pic_tags(&t.a).iter().filter_map(|g| super::pic_ready(g)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         {
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             p.smooth = true;
             p.clear();
             // dark mode: black glass, a touch lighter toward the bottom
-            if let Some(g) = p.path(|b| super::rr(b, body, body_r)) {
+            // (the round buttons that are lenses are cut out of the black, so their own glass shows through)
+            let holes: Vec<(Rect, f32)> = S_LENS
+                .with(|l| l.borrow().iter().map(|e| (Rect::centered(e.0, e.1, e.2 * 2.0, e.2 * 2.0), e.2)).collect());
+            if let Some(g) = p.path(|b| {
+                super::rr(b, body, body_r);
+                for (hr, hrad) in &holes {
+                    b.smooth_rounded_rect_ccw(*hr, *hrad);
+                }
+            }) {
                 p.fill_geometry_vgrad(
                     &g,
                     body.y,
                     body.bottom(),
-                    &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.985)), (1.0, Color::rgba(0.045, 0.045, 0.05, 0.985))],
+                    &super::black_fade(0.985, 0.04, super::BLACK_END, super::SIRI_FLOOR),
                 );
             }
             super::lit_rim(&mut p, body, body_r, 0.7);
+            edge_glow(&mut p, body, body_r, 0.4 + 0.6 * gt);
             if ca > 0.001 {
                 p.alpha = ca;
                 p.push_clip(body);
@@ -867,7 +961,12 @@ impl Win {
                     p.pop_clip();
                     // the list fades out under the buttons
                     let fade = Rect::new(body.x, h - 104.0, body.w, 104.0);
-                    if let Some(g) = p.path(|b| super::rr(b, fade, 0.0)) {
+                    if let Some(g) = p.path(|b| {
+                        super::rr(b, fade, 0.0);
+                        for (hr, hrad) in holes.iter().filter(|(hr, _)| hr.cy() > fade.y) {
+                            b.smooth_rounded_rect_ccw(*hr, *hrad);
+                        }
+                    }) {
                         p.fill_geometry_vgrad(
                             &g,
                             fade.y,
@@ -878,11 +977,24 @@ impl Win {
                     // search at the left, a new chat at the right (round glass), the search field between them
                     let sb = Rect::centered(44.0, h - 42.0, 48.0, 48.0);
                     glass_btn(&mut p, sb, self.search);
-                    magnifier(&mut p, sb.cx(), sb.cy(), 1.0, white);
+                    // search: the glass pops
+                    let sa = super::btn_age("s-search");
+                    magnifier(
+                        &mut p,
+                        sb.cx(),
+                        sb.cy(),
+                        super::btn_press(sa) * (1.0 + 0.25 * super::btn_bump(sa, 0.35)),
+                        white,
+                    );
                     hot.search = Some(sb.expand(3.0));
                     let nb = Rect::centered(w - 44.0, h - 42.0, 48.0, 48.0);
                     glass_btn(&mut p, nb, false);
-                    p.icon(Icon::Edit, nb.inset(14.0), white);
+                    // a new chat: the pencil wiggles
+                    let na = super::btn_age("s-new");
+                    let wig = if na < 0.6 { 14.0 * (na * 30.0).sin() * (1.0 - na / 0.6) } else { 0.0 };
+                    let prev = p.push_rotate(wig, nb.cx(), nb.cy());
+                    p.icon(Icon::Edit, grow_r(nb.inset(14.0), super::btn_press(na)), white);
+                    p.pop_local(prev);
                     hot.compose = Some(nb.expand(3.0));
                     if self.search {
                         let fr = Rect::new(sb.right() + 10.0, sb.y, nb.x - 10.0 - (sb.right() + 10.0), 48.0);
@@ -926,7 +1038,7 @@ impl Win {
                         let answers: Vec<String> = self.turns.iter().map(|t| super::plain(&t.a)).collect();
                         let mut sizes: Vec<(f32, f32, f32)> = Vec::with_capacity(self.turns.len());
                         let mut total = 12.0;
-                        for (t, a) in self.turns.iter().zip(&answers) {
+                        for (ti, (t, a)) in self.turns.iter().zip(&answers).enumerate() {
                             let (tw, _) = p.measure(&t.q, &bub_one);
                             let bw = (tw + 30.0).min(bmax);
                             let bh = p.measure_wrapped(&t.q, &bub_st, bw - 30.0) + 20.0;
@@ -937,6 +1049,7 @@ impl Win {
                                 + if t.files > 0 { 18.0 } else { 0.0 }
                                 + ah
                                 + if a.is_empty() { 0.0 } else { 34.0 }
+                                + if pics.get(ti).is_some_and(|v| !v.is_empty()) { PIC_H + 12.0 } else { 0.0 }
                                 + 18.0;
                         }
                         max_scroll = (total - area.h).max(0.0);
@@ -964,14 +1077,50 @@ impl Win {
                                 );
                                 y += 18.0;
                             }
+                            if let Some(pv) = pics.get(i).filter(|v| !v.is_empty()) {
+                                super::draw_pic_strip(&mut p, pv, area.x, y, area.w, PIC_H);
+                                y += PIC_H + 12.0;
+                            }
                             if a.is_empty() {
                                 if waiting && i + 1 == self.turns.len() {
-                                    super::dots(&mut p, area.x + 11.0, y + 13.0, 8.0, t_spin(self.born), 1.0);
-                                    p.text("Searching", Rect::new(area.x + 30.0, y, area.w - 30.0, 26.0), &dim_st);
+                                    let ts = self.born.elapsed().as_secs_f32();
+                                    // one dot first, the others grow out of it into the ring
+                                    super::dots_in(
+                                        &mut p,
+                                        area.x + 11.0,
+                                        y + 13.0,
+                                        8.0,
+                                        t_spin(self.born),
+                                        1.0,
+                                        (ts / 0.55).min(1.0),
+                                    );
+                                    // the word fades in once the ring has formed, then its light slowly rises and falls
+                                    let la = ((ts - 0.40) / 0.30).clamp(0.0, 1.0)
+                                        * (0.55 + 0.45 * (0.5 - 0.5 * (ts * 3.2).cos()));
+                                    let keep = p.alpha;
+                                    p.alpha = keep * la;
+                                    p.text(
+                                        "Searching",
+                                        Rect::new(area.x + 30.0, y, area.w - 30.0, 26.0),
+                                        &TextStyle { color: Color::white(0.88), ..dim_st },
+                                    );
+                                    p.alpha = keep;
                                 }
                             } else {
                                 let col = if t.err { Color::rgba(1.0, 0.62, 0.58, 0.95) } else { Color::white(0.93) };
-                                p.text(a, Rect::new(area.x, y, area.w, *ah), &TextStyle { color: col, ..ans_st });
+                                let st = TextStyle { color: col, ..ans_st };
+                                let ar = Rect::new(area.x, y, area.w, *ah);
+                                match self.reveal {
+                                    Some((ri, t0)) if ri == i && !t.err => {
+                                        let rpx = super::wipe_px(*ah, t0.elapsed().as_secs_f32());
+                                        if rpx < *ah + super::REVEAL_EDGE {
+                                            super::draw_reveal(&mut p, a, ar, &st, rpx);
+                                        } else {
+                                            p.text(a, ar, &st);
+                                        }
+                                    }
+                                    _ => p.text(a, ar, &st),
+                                }
                             }
                             y += ah;
                             if !a.is_empty() {
@@ -1009,7 +1158,8 @@ impl Win {
                     p.fill_rounded(inp, 26.0, Color::white(0.10));
                     super::rim(&mut p, inp, 26.0, 0.8);
                     let ist = TextStyle::new(15.0, Color::white(0.96));
-                    let ir = Rect::new(inp.x + 50.0, inp.y, inp.w - 50.0 - 60.0, inp.h);
+                    let sroom = if self.cfg.see_screen { 36.0 } else { 0.0 };
+                    let ir = Rect::new(inp.x + 50.0, inp.y, inp.w - 50.0 - 60.0 - sroom, inp.h);
                     let plus = Rect::centered(inp.x + 26.0, inp.cy(), 30.0, 30.0);
                     p.icon(Icon::Plus, plus.inset(7.5), Color::white(0.85));
                     hot.plus = Some(plus.expand(4.0));
@@ -1072,6 +1222,18 @@ impl Win {
                     p.line(ax, ay - 6.5, ax - 5.5, ay - 1.0, 2.2, ink);
                     p.line(ax, ay - 6.5, ax + 5.5, ay - 1.0, 2.2, ink);
                     hot.send = Some(sbr.expand(4.0));
+                    // the screen button: pressed, the picture of the screen goes with the next question for sure
+                    S_SCREEN_BTN.with(|b| b.set(None));
+                    if self.cfg.see_screen {
+                        let (bx, by) = (inp.right() - 66.0, inp.cy());
+                        super::screen_btn_draw(
+                            &mut p,
+                            bx,
+                            by,
+                            super::SCREEN_ONCE.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                        S_SCREEN_BTN.with(|b| b.set(Some(Rect::centered(bx, by, 32.0, 32.0))));
+                    }
                 }
 
                 // -- the top: back at the left (to the conversations, or back to the chat), close at the right --
@@ -1092,7 +1254,9 @@ impl Win {
                 if !listing || !self.turns.is_empty() {
                     let back = Rect::centered(34.0, 30.0, 36.0, 36.0);
                     glass_btn(&mut p, back, false);
-                    chevron_left(&mut p, back.cx(), back.cy(), white);
+                    // back: the arrow nudges the way it goes
+                    let ba = super::btn_age("s-back");
+                    chevron_left(&mut p, back.cx() - 4.0 * super::btn_bump(ba, 0.35), back.cy(), white);
                     hot.back = Some(back.expand(4.0));
                 }
                 let close = Rect::centered(w - 34.0, 30.0, 36.0, 36.0);
@@ -1155,11 +1319,84 @@ fn preview(a: &str) -> String {
     }
 }
 
+/// The soft light along the inside of the Siri window's glass (iOS 27): blue, a little violet toward the bottom,
+/// strongest along the lower edge and corners, thin up the sides and fading inward (`k` is how much shows).
+fn edge_glow(p: &mut Painter, r: Rect, rad: f32, k: f32) {
+    if k <= 0.01 || r.w < 40.0 || r.h < 40.0 {
+        return;
+    }
+    const N: usize = 8;
+    // a thin film all the way round
+    for i in 0..N {
+        let f = 1.0 - i as f32 / N as f32;
+        let inset = 0.8 + i as f32 * 1.6;
+        p.stroke_rounded(r.inset(inset), (rad - inset).max(2.0), 1.8, Color::rgba(0.36, 0.52, 1.0, 0.030 * f * f * k));
+    }
+    // and the same ring again over the lower part only, in layers, so the light builds toward the bottom edge
+    for j in 0..4 {
+        let band = r.h * (0.46 - 0.10 * j as f32);
+        p.push_clip(Rect::new(r.x, r.bottom() - band, r.w, band));
+        for i in 0..N {
+            let f = 1.0 - i as f32 / N as f32;
+            let inset = 0.8 + i as f32 * 1.6;
+            let a = 0.022 * f * f * k;
+            let col = if j < 2 { Color::rgba(0.34, 0.50, 1.0, a) } else { Color::rgba(0.62, 0.48, 1.0, a) };
+            p.stroke_rounded(r.inset(inset), (rad - inset).max(2.0), 1.8, col);
+        }
+        p.pop_clip();
+    }
+}
+
+thread_local! {
+    /// The window's buttons that are lenses of clear glass this frame: (centre x, centre y, radius, how far in 0 - 1).
+    static S_LENS: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How far they have turned into clear glass (eased), and the last frame's time.
+    static S_LENS_K: std::cell::Cell<(f32, Option<Instant>)> = const { std::cell::Cell::new((0.0, None)) };
+}
+
+/// Eases the window's lenses in once it has grown, and drops them at once otherwise: how far in, and still moving.
+fn s_lens_step(settled: bool) -> (f32, bool) {
+    S_LENS_K.with(|c| {
+        let (v, last) = c.get();
+        let now = Instant::now();
+        let dt = last.map_or(0.0, |l: Instant| now.duration_since(l).as_secs_f32()).min(0.1);
+        let v = if settled { (v + dt / 0.28).min(1.0) } else { 0.0 };
+        c.set((v, Some(now)));
+        (v * v * (3.0 - 2.0 * v), settled && v < 1.0)
+    })
+}
+
+/// The window's lens at (cx, cy), if that button is one this frame: how far in.
+fn s_lens(cx: f32, cy: f32) -> Option<f32> {
+    S_LENS.with(|l| l.borrow().iter().find(|e| (e.0 - cx).abs() < 2.0 && (e.1 - cy).abs() < 2.0).map(|e| e.3))
+}
+
+thread_local! {
+    /// Where the screen button was last drawn in the window.
+    static S_SCREEN_BTN: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
+
 /// A round button of glass (lit while its mode is on).
 fn glass_btn(p: &mut Painter, r: Rect, lit: bool) {
     let rad = r.w.min(r.h) * 0.5;
-    p.fill_circle(r.cx(), r.cy(), rad, Color::white(if lit { 0.22 } else { 0.12 }));
+    let (cx, cy) = (r.cx(), r.cy());
+    match s_lens(cx, cy) {
+        // a lens of clear glass: the window's black is cut away under it (it is put back while the lens comes in), a
+        // light frost, and white light on its rim
+        Some(k) => {
+            p.fill_circle(cx, cy, rad, Color::rgba(0.0, 0.0, 0.0, 0.95 * (1.0 - k) + 0.30 * k));
+            let frost = if lit { 0.22 - 0.06 * k } else { 0.12 - 0.06 * k };
+            p.fill_circle(cx, cy, rad, Color::white(frost));
+            super::lens_rims(p, cx, cy, rad, k);
+        }
+        None => p.fill_circle(cx, cy, rad, Color::white(if lit { 0.22 } else { 0.12 })),
+    }
     super::rim(p, r, rad, 0.8);
+}
+
+/// `r` grown (or shrunk) by `k` about its middle.
+fn grow_r(r: Rect, k: f32) -> Rect {
+    Rect::centered(r.cx(), r.cy(), r.w * k, r.h * k)
 }
 
 /// "<": the back arrow.

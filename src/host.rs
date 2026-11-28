@@ -566,10 +566,14 @@ impl Host {
                 3 => amt.max(0.6),
                 // the launcher's own blur shows even with the edge bend off (it then bends nothing)
                 4 => amt.max(0.002),
+                // the launcher's buttons are lenses: they always bend a little
+                6 => amt.max(0.45),
                 _ => amt,
             };
             bend_piece(&c, key, i, g, r, rad, op, amt, style);
         }
+        // the live picture follows the pieces at once, even while the screen behind stands still
+        crate::glasscap::flush();
     }
 }
 

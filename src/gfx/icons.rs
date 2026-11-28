@@ -99,6 +99,16 @@ pub fn draw(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
     } else {
         c
     };
+    draw_keep(p, icon, r, c);
+}
+
+/// An icon in exactly the colour given, also in the monochrome look (for a symbol whose colour means something, like
+/// the blue Wi-Fi on its white circle).
+pub fn draw_keep(p: &mut Painter, icon: Icon, r: Rect, c: Color) {
+    if icon == Icon::CapsLock {
+        caps_lock(p, r, c);
+        return;
+    }
     // the Phosphor glyphs fill more of their box than the old hand-drawn set did
     let s = r.w.min(r.h) * 0.94;
     let b = r.center_square(s);

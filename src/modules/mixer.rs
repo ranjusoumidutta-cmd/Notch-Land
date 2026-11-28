@@ -361,13 +361,22 @@ fn slider_row(
     if hot {
         ui.hot = true;
     }
+    // (let go, it stays where it was left: the glide goes on from there, and the value it was set to is kept until the
+    // system says the same, so it never slides back to the old value first)
     let shown = match drag.or(tap) {
-        Some(v) => v,
-        None => ui.glide(gkey(tag, 2), level.clamp(0.0, 1.0)),
+        Some(v) => {
+            ui.glide_set(gkey(tag, 2), v);
+            crate::modules::widgets::hold_value(gkey(tag, 2), v);
+            v
+        }
+        None => {
+            let target = crate::modules::widgets::held_value(gkey(tag, 2), level.clamp(0.0, 1.0));
+            ui.glide(gkey(tag, 2), target)
+        }
     };
     // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
     let lift = ui.spring(gkey(tag, 3), if drag.is_some() { 1.0 } else { 0.0 }, 0.22, 1.0);
-    let fill = if muted { Color::white(0.35) } else { crate::modules::widgets::GLASS_BLUE };
+    let fill = if muted { Color::white(0.30) } else { crate::modules::widgets::GLASS_GREY };
     let tr = Rect::new(track.x, track.cy() - 3.0, track.w, 6.0);
     crate::modules::widgets::glass_slider(
         ui.p,

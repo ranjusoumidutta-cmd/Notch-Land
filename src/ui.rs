@@ -516,6 +516,14 @@ impl<'p, 'a> Ui<'p, 'a> {
     /// Eases a value towards `target` instead of jumping: call it every frame
     /// with the same key and show the result. Keeps frames coming until it has
     /// arrived, then costs nothing.
+    /// Put a glide straight at `value` (a slider that was dragged there: it glides on from where it was let go).
+    pub fn glide_set(&mut self, key: u64, value: f32) {
+        let now = self.now;
+        GLIDE.with(|m| {
+            m.borrow_mut().insert(key, (value, now));
+        });
+    }
+
     pub fn glide(&mut self, key: u64, target: f32) -> f32 {
         let now = self.now;
         let (v, moving) = GLIDE.with(|m| {

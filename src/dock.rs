@@ -643,6 +643,7 @@ impl Dock {
                     r = Rect::new(self.drag_x - s * 0.5, icon_bottom - s - 8.0, s, s);
                 }
                 match self.icons.get(&it.key).and_then(|o| o.as_ref()) {
+                    Some(img) if self.cfg.clear_icons => p.image(&clear_icon(img), r, 0.0, 1.0),
                     Some(img) => p.image(img, r, 0.0, 1.0),
                     None => {
                         p.fill_rounded(r, s * 0.24, Color::white(0.16));
@@ -1414,6 +1415,40 @@ fn nice_name(path: &str) -> String {
 
 fn icon_key(it: &Item) -> String {
     format!("{}|{}|{}", it.path.to_ascii_lowercase(), it.label.to_ascii_lowercase(), it.png.as_deref().unwrap_or(""))
+}
+
+thread_local! {
+    /// The clear-glass look of each icon, made once (by the icon's picture).
+    static CLEAR: std::cell::RefCell<HashMap<u64, ImageData>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// A dock icon as clear glass (Settings → Dock → "Clear icons"): the picture turned into frosted white, brighter where
+/// the icon is light, so its shape and its symbol show through the glass as macOS 26's clear icons do.
+fn clear_icon(img: &ImageData) -> ImageData {
+    CLEAR.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(i) = c.get(&img.id) {
+            return i.clone();
+        }
+        let mut px = Vec::with_capacity(img.pixels.len());
+        for q in img.pixels.chunks_exact(4) {
+            let a = q[3] as f32 / 255.0;
+            if a <= 0.0 {
+                px.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let (b, g, r) = (q[0] as f32 / 255.0 / a, q[1] as f32 / 255.0 / a, q[2] as f32 / 255.0 / a);
+            let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+            let v = (a * (0.28 + 0.62 * lum) * 255.0).round().clamp(0.0, 255.0) as u8;
+            px.extend_from_slice(&[v, v, v, v]);
+        }
+        let out = ImageData::from_pbgra(img.width, img.height, px);
+        if c.len() > 200 {
+            c.clear();
+        }
+        c.insert(img.id, out.clone());
+        out
+    })
 }
 
 /// A .png from the dock-icons folder if there is one, else the icon the shell shows for the file.

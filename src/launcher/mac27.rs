@@ -21,6 +21,9 @@ use std::time::Instant;
 #[path = "siri.rs"]
 pub(crate) mod siri;
 
+#[path = "web.rs"]
+mod web;
+
 /// The listening orb (what the pill turns into while the microphone is on), its width and height.
 const ORB: f32 = 74.0;
 /// The "Siri orb size" setting (1 = 74 dips) and how far down the orb sits from the bar (dips).
@@ -143,7 +146,7 @@ const ASK_H: f32 = 196.0;
 const PY: f32 = (FRAME_H - PH) * 0.5;
 const PANEL_GAP: f32 = 8.0;
 /// The soft edge of the answer's wipe from the top (pixels).
-const REVEAL_EDGE: f32 = 34.0;
+const REVEAL_EDGE: f32 = 96.0;
 /// The row of chips at the top of the results (what to show).
 const CHIP_H: f32 = 38.0;
 const PANEL_R: f32 = 21.0;
@@ -493,9 +496,13 @@ const LOOK_H: f32 = 430.0;
 /// The words of the capsule while it waits, and how wide the capsule is for each.
 
 fn label_text(stage: usize, _q: &str) -> String {
-    // as in the macOS 27 video: one phrase the whole time it thinks
-    let _ = stage;
-    "Looking into it".to_string()
+    // as in the macOS 27 video: the capsule says what it is doing, and the words change as it goes on
+    match stage % 3 {
+        0 => "Working",
+        1 => "Looking into it",
+        _ => "Going over results",
+    }
+    .to_string()
 }
 
 static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -1384,9 +1391,11 @@ fn allow_command(cmd: &str) -> bool {
 static LAST_IMG: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The picture shown with the newest answer: (what was asked for, the picture).
+#[allow(dead_code)]
 static ANS_PIC: Mutex<Option<(String, Option<ImageData>)>> = Mutex::new(None);
 
 /// The `[[image: ...]]` line Siri ends an answer with, if there is one.
+#[allow(dead_code)]
 fn pic_tag(answer: &str) -> Option<String> {
     let l = answer.lines().rev().find(|l| !l.trim().is_empty())?.trim();
     let inner = l.strip_prefix("[[image:")?.strip_suffix("]]")?.trim();
@@ -1398,6 +1407,10 @@ fn fetch_pic(tag: &str) -> Option<ImageData> {
     use crate::sys::http::{fetch, Timeouts};
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let ua = [("User-Agent", "DynamicNotch/3 (Siri pictures)".to_string())];
+    let (name, strict) = match tag.strip_prefix("auto:") {
+        Some(r) => (r.trim(), true),
+        None => (tag, false),
+    };
     let enc = |s: &str| -> String {
         s.bytes()
             .map(|b| match b {
@@ -1407,14 +1420,21 @@ fn fetch_pic(tag: &str) -> Option<ImageData> {
             })
             .collect()
     };
-    let url = if let Some(site) = tag.strip_prefix("site:") {
+    let url = if let Some(u) = tag.strip_prefix("web:") {
+        // a picture a web search offered (the finished answer was checked: only the search's own addresses stay)
+        let u = u.trim();
+        if !u.starts_with("https://") || u.len() > 600 {
+            return None;
+        }
+        u.to_string()
+    } else if let Some(site) = tag.strip_prefix("site:") {
         let host =
             site.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next()?.to_string();
         format!("https://www.google.com/s2/favicons?domain={}&sz=128", enc(&host))
     } else {
         let (st, body) = fetch(
             "GET",
-            &format!("https://en.wikipedia.org/api/rest_v1/page/summary/{}", enc(tag)),
+            &format!("https://en.wikipedia.org/api/rest_v1/page/summary/{}", enc(name)),
             &ua,
             &[],
             Timeouts::DEFAULT,
@@ -1426,6 +1446,9 @@ fn fetch_pic(tag: &str) -> Option<ImageData> {
             return None;
         }
         let v: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        if strict && !web::is_place_or_person(&v) {
+            return None;
+        }
         v.get("thumbnail").or_else(|| v.get("originalimage"))?.get("source")?.as_str()?.to_string()
     };
     let (st, bytes) = fetch("GET", &url, &ua, &[], Timeouts::DEFAULT, 6 * 1024 * 1024, &cancel).ok()?;
@@ -1433,6 +1456,131 @@ fn fetch_pic(tag: &str) -> Option<ImageData> {
         return None;
     }
     crate::gfx::image::decode(&bytes, 480)
+}
+
+/// The pictures fetched for answers, by tag: (the tag, the picture once it has come, whether the fetch is over). The
+/// newest few are kept.
+static PIC_CACHE: Mutex<Vec<(String, Option<ImageData>, bool)>> = Mutex::new(Vec::new());
+
+/// The picture lines that end an answer (`[[image: ...]]`, up to three).
+fn pic_tags(answer: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in answer.lines().rev().filter(|l| !l.trim().is_empty()) {
+        let Some(inner) = l.trim().strip_prefix("[[image:").and_then(|r| r.strip_suffix("]]")) else {
+            break;
+        };
+        let inner = inner.trim();
+        if !inner.is_empty() && inner.len() < 600 && !out.iter().any(|t| t == inner) {
+            out.push(inner.to_string());
+        }
+        if out.len() == 3 {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Ask for a picture in the background (only the first time a tag is asked for); the window is told when it has come.
+fn pic_request(tag: &str, hwnd: windows::Win32::Foundation::HWND) {
+    {
+        let Ok(mut c) = PIC_CACHE.lock() else { return };
+        if c.iter().any(|e| e.0 == tag) {
+            return;
+        }
+        c.push((tag.to_string(), None, false));
+        if c.len() > 16 {
+            c.remove(0);
+        }
+    }
+    let (tag, hw) = (tag.to_string(), SendHwnd::new(hwnd));
+    let _ = std::thread::Builder::new().name("siri-picture".into()).spawn(move || {
+        let img = fetch_pic(&tag);
+        if let Ok(mut c) = PIC_CACHE.lock() {
+            if let Some(e) = c.iter_mut().find(|e| e.0 == tag) {
+                e.1 = img;
+                e.2 = true;
+            }
+        }
+        unsafe {
+            let _ = PostMessageW(Some(hw.hwnd()), WM_AI, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// The picture for a tag, once it has come.
+fn pic_ready(tag: &str) -> Option<ImageData> {
+    PIC_CACHE.lock().ok().and_then(|c| c.iter().find(|e| e.0 == tag).and_then(|e| e.1.clone()))
+}
+
+/// Is the picture for a tag still on its way?
+fn pic_loading(tag: &str) -> bool {
+    PIC_CACHE.lock().ok().is_some_and(|c| c.iter().any(|e| e.0 == tag && !e.2))
+}
+
+/// Up to three pictures side by side, each as tall as `h` (squeezed a little if they would not fit in `max_w`).
+fn draw_pic_strip(p: &mut Painter, pics: &[ImageData], x: f32, y: f32, max_w: f32, h: f32) {
+    const GAP: f32 = 8.0;
+    let mut ws: Vec<f32> =
+        pics.iter().map(|i| (h * i.width as f32 / i.height.max(1) as f32).clamp(h * 0.7, h * 1.9)).collect();
+    let gaps = GAP * ws.len().saturating_sub(1) as f32;
+    let sum: f32 = ws.iter().sum();
+    if sum + gaps > max_w && sum > 1.0 {
+        let k = ((max_w - gaps) / sum).max(0.3);
+        for w in ws.iter_mut() {
+            *w *= k;
+        }
+    }
+    let mut cx = x;
+    for (img, w) in pics.iter().zip(&ws) {
+        let r = Rect::new(cx, y, *w, h);
+        p.image(img, r, 14.0, 1.0);
+        p.stroke_rounded(r.inset(0.5), 13.5, 1.0, Color::white(0.10));
+        cx += w + GAP;
+    }
+}
+
+/// How far down an answer of height `ah` shows `t` seconds after it began to wipe in (pixels from its top): a calm
+/// ease that takes a second and a half or so for a short answer and no more than two and a half for a long one.
+fn wipe_px(ah: f32, t: f32) -> f32 {
+    let d = (1.1 + ah / 260.0).min(2.4);
+    let x = (t / d).clamp(0.0, 1.0);
+    (ah + REVEAL_EDGE) * (x * x * (3.0 - 2.0 * x))
+}
+
+/// Text that is wiped in from the top: solid down to the front (`shown` pixels from the top of `r`, less the soft
+/// edge), then bands that fade out toward the front and rise a little as they settle.
+fn draw_reveal(p: &mut Painter, text: &str, r: Rect, st: &TextStyle, shown: f32) {
+    const BANDS: usize = 14;
+    let a0 = p.alpha;
+    let solid = (shown - REVEAL_EDGE).max(0.0).min(r.h);
+    if solid > 0.0 {
+        p.push_clip(Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, solid + 4.0));
+        p.text(text, r, st);
+        p.pop_clip();
+    }
+    let bh = REVEAL_EDGE / BANDS as f32;
+    for i in 0..BANDS {
+        let top = shown - REVEAL_EDGE + i as f32 * bh;
+        let (t0, t1) = (top.max(0.0), (top + bh).min(r.h));
+        if t1 <= t0 {
+            continue;
+        }
+        let k = 1.0 - (i as f32 + 0.5) / BANDS as f32;
+        p.alpha = a0 * k.powf(1.7);
+        let band = Rect::new(r.x - 4.0, r.y + t0, r.w + 8.0, t1 - t0);
+        p.push_clip(band);
+        // as in macOS 27: the words come in out of a soft blur and sharpen as they settle
+        let tr = Rect::new(r.x, r.y + (1.0 - k) * 10.0, r.w, r.h);
+        let sigma = 4.5 * (1.0 - k).powf(1.3);
+        if sigma > 0.35 {
+            p.text_blurred_in(text, tr, st, sigma, band);
+        } else {
+            p.text(text, tr, st);
+        }
+        p.pop_clip();
+    }
+    p.alpha = a0;
 }
 
 /// Is this routine thing something that can be opened (a web address, a folder or file, mute, or an app's name)?
@@ -1928,6 +2076,165 @@ pub(super) struct Att {
     pub(super) text: Option<String>,
 }
 
+/// "Let Siri see your screen" (Settings → Gemini): a small picture of the screen, taken as the launcher opens (before it
+/// shows, so it is what you were working on), goes with each question. Kept here as a JPEG, with when it was taken.
+static SCREEN: Mutex<Option<(Instant, Vec<u8>)>> = Mutex::new(None);
+
+/// The picture is at most this wide (pixels): enough to read a window, small enough to send quickly.
+const SCREEN_W: usize = 1024;
+
+/// Copy the screen the point (`x`, `y`) is on, now, and make it a small JPEG in the background.
+pub(crate) fn screen_snap(x: i32, y: i32) {
+    // (a new launcher: the screen button starts off again)
+    SCREEN_ONCE.store(false, std::sync::atomic::Ordering::Relaxed);
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let r = unsafe {
+        let mon = MonitorFromPoint(windows::Win32::Foundation::POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return;
+        }
+        mi.rcMonitor
+    };
+    let Some(shot) = crate::refract::grab(r.left, r.top, r.right - r.left, r.bottom - r.top) else { return };
+    let _ = std::thread::Builder::new().name("siri-screen".into()).spawn(move || {
+        // shrunk by a whole number (each pixel the average of the ones it stands for), as BGR for the JPEG
+        let f = shot.w.div_ceil(SCREEN_W).max(1);
+        let (w, h) = (shot.w / f, shot.h / f);
+        if w < 8 || h < 8 {
+            return;
+        }
+        let n = (f * f) as u32;
+        let mut bgr = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let (mut b, mut g, mut rr) = (0u32, 0u32, 0u32);
+                for dy in 0..f {
+                    let row = (y * f + dy) * shot.w + x * f;
+                    for p in &shot.px[row..row + f] {
+                        b += p & 0xFF;
+                        g += (p >> 8) & 0xFF;
+                        rr += (p >> 16) & 0xFF;
+                    }
+                }
+                let o = (y * w + x) * 3;
+                bgr[o] = (b / n) as u8;
+                bgr[o + 1] = (g / n) as u8;
+                bgr[o + 2] = (rr / n) as u8;
+            }
+        }
+        if let Some(jpg) = jpeg_encode(w as u32, h as u32, &bgr) {
+            if let Ok(mut g) = SCREEN.lock() {
+                *g = Some((Instant::now(), jpg));
+            }
+        }
+    });
+}
+
+/// The screen's picture for a question, when it was taken in the last three minutes.
+fn screen_att() -> Option<Att> {
+    let g = SCREEN.lock().ok()?;
+    let (at, jpg) = g.as_ref()?;
+    (at.elapsed().as_secs() < 180).then(|| Att {
+        name: "screen.jpg".into(),
+        mime: "image/jpeg".into(),
+        data: jpg.clone(),
+        text: None,
+    })
+}
+
+/// A JPEG of BGR pixels (by way of a file in the temp folder: the encoder wants a place to write).
+fn jpeg_encode(w: u32, h: u32, bgr: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("dn_siri_screen_{stamp}.jpg"));
+    let ok = unsafe { jpeg_write(w, h, bgr, &path).is_ok() };
+    let bytes = if ok { std::fs::read(&path).ok() } else { None };
+    let _ = std::fs::remove_file(&path);
+    bytes
+}
+
+unsafe fn jpeg_write(w: u32, h: u32, bgr: &[u8], out: &std::path::Path) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    let fail = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let wide: Vec<u16> = out.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let file = wic.CreateStream()?;
+    file.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()), 0x4000_0000)?;
+    let enc = wic.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+    enc.Initialize(&file, WICBitmapEncoderNoCache)?;
+    let mut fr: Option<IWICBitmapFrameEncode> = None;
+    let mut opts: Option<IPropertyBag2> = None;
+    enc.CreateNewFrame(&mut fr, &mut opts)?;
+    let fr = fr.ok_or_else(fail)?;
+    fr.Initialize(opts.as_ref())?;
+    fr.SetSize(w, h)?;
+    let want = GUID_WICPixelFormat24bppBGR;
+    let mut got = want;
+    fr.SetPixelFormat(&mut got)?;
+    if got != want {
+        return Err(fail());
+    }
+    fr.WritePixels(h, w * 3, bgr)?;
+    fr.Commit()?;
+    enc.Commit()?;
+    Ok(())
+}
+
+/// The screen button in the bar (pressed: the screen's picture goes with the next question for sure), and where it was
+/// last drawn.
+static SCREEN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static SCREEN_BTN: std::cell::Cell<Rect> = const { std::cell::Cell::new(ZERO) };
+    /// This question may use the look_at_screen tool (set on the assistant's thread for the question it is asking).
+    static SCREEN_TOOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What Siri is told when it may look at the screen by itself.
+const SCREEN_NOTE: &str =
+    "You can see the user's screen with the look_at_screen tool. Use it only when the question is \
+    about what is on their screen or what they are working on (a page, a window, an error, some code or a document in \
+    front of them); for anything else never use it.";
+
+/// The look_at_screen tool, as Groq wants it.
+fn screen_tool_json() -> serde_json::Value {
+    serde_json::json!({ "type": "function", "function": {
+        "name": "look_at_screen",
+        "description": "See a picture of the user's screen as it was just before they asked. Only for questions about \
+            what is on their screen or what they are working on.",
+        "parameters": { "type": "object", "properties": {} }
+    }})
+}
+
+/// The screen button (Siri's card and window): a small glass circle with a screen on its stand; white while it is on.
+pub(super) fn screen_btn_draw(p: &mut Painter, bx: f32, by: f32, on: bool) {
+    let s = btn_press(btn_age("screen"));
+    let br = 14.0 * s;
+    p.fill_circle(bx, by, br, if on { Color::white(0.92) } else { Color::white(0.10) });
+    lens_rims(p, bx, by, br, if on { 0.5 } else { 0.8 });
+    let ink = if on { Color::rgba(0.05, 0.05, 0.07, 0.95) } else { Color::white(0.80) };
+    let sr = Rect::centered(bx, by - 1.5 * s, 13.0 * s, 9.0 * s);
+    p.stroke_rounded(sr, 2.0 * s, 1.5, ink);
+    p.line(bx, sr.bottom(), bx, sr.bottom() + 2.5 * s, 1.5, ink);
+    p.line(bx - 3.5 * s, sr.bottom() + 2.6 * s, bx + 3.5 * s, sr.bottom() + 2.6 * s, 1.5, ink);
+}
+
+/// The screen button was pressed: on for the next question (a fresh picture is taken when there is no recent one), or
+/// off again. (x, y) is a point on the screen the picture is taken of.
+pub(super) fn screen_btn_press(x: i32, y: i32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = !SCREEN_ONCE.load(Relaxed);
+    if on && screen_att().is_none() {
+        screen_snap(x, y);
+    }
+    SCREEN_ONCE.store(on, Relaxed);
+    btn_fire("screen");
+}
+
 /// Most bytes of files that go with one question.
 pub(super) const ATT_MAX: usize = 18_000_000;
 
@@ -2106,7 +2413,30 @@ fn groq_chat(
     // with pictures a model that can see is used, and it answers without the file tools
     let pics: Vec<&Att> = atts.iter().filter(|a| a.mime.starts_with("image/")).take(3).collect();
     let index = if pics.is_empty() { index } else { None };
-    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({ "role": "system", "content": system })];
+    // the web: Tavily (an ordinary tool) for the chat model, Groq's browser search on gpt-oss-120b once Tavily's
+    // credits are used up (gpt-oss cannot see pictures, so with a picture there is no browser search)
+    web::begin_turn();
+    let wmode = match web::mode() {
+        web::Mode::Browser if !pics.is_empty() => web::Mode::Off,
+        m => m,
+    };
+    let mut web_hit = false;
+    // Siri may look at the screen by itself (Qwen can see; once is enough)
+    let screen_tool = SCREEN_TOOL.with(|t| t.get())
+        && pics.is_empty()
+        && wmode != web::Mode::Browser
+        && cfg.groq_model.trim().starts_with("qwen/");
+    let mut looked = false;
+    let sys_prompt: String = {
+        let base = match wmode {
+            web::Mode::Tavily => format!("{system} {}", web::PROMPT_TAVILY),
+            web::Mode::Browser => format!("{system} {}", web::PROMPT_BROWSER),
+            web::Mode::Off => system.to_string(),
+        };
+        let note = if screen_tool { SCREEN_NOTE } else { "" };
+        format!("{base} {} {note}", web::PROMPT_PICTURES)
+    };
+    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({ "role": "system", "content": sys_prompt })];
     for (q, a) in history {
         messages.push(serde_json::json!({ "role": "user", "content": q }));
         messages.push(serde_json::json!({ "role": "assistant", "content": a }));
@@ -2123,7 +2453,13 @@ fn groq_chat(
     }
     // the models to try in turn: each has its own daily allowance on Groq, so when one has used up its share (or
     // Groq has taken it away) the next one answers instead, and you never see the limit
-    let first = if pics.is_empty() { cfg.groq_model.trim() } else { "qwen/qwen3.8-27b" };
+    let first = if wmode == web::Mode::Browser {
+        web::FALLBACK_MODEL
+    } else if pics.is_empty() {
+        cfg.groq_model.trim()
+    } else {
+        "qwen/qwen3.8-27b"
+    };
     let mut chain: Vec<&str> = vec![first];
     if pics.is_empty() {
         for m in ["openai/gpt-oss-120b", "openai/gpt-oss-20b"] {
@@ -2142,9 +2478,16 @@ fn groq_chat(
             "messages": messages,
             "max_completion_tokens": cfg.max_tokens,
         });
-        if index.is_some() {
-            body["tools"] = tools.clone();
-            body["tool_choice"] = serde_json::json!("auto");
+        let mut tools_now = web::tools_for(wmode, &tools, index.is_some(), web_hit);
+        if screen_tool && !looked && model.starts_with("qwen/") {
+            tools_now.push(screen_tool_json());
+        }
+        if !tools_now.is_empty() {
+            body["tools"] = serde_json::Value::Array(tools_now);
+            // (Groq's browser search is built in on its side and is left to decide for itself)
+            if wmode != web::Mode::Browser {
+                body["tool_choice"] = serde_json::json!("auto");
+            }
         }
         if model.starts_with("openai/gpt-oss") {
             // a launcher wants the answer now, not after a long think
@@ -2152,19 +2495,22 @@ fn groq_chat(
         } else if model.starts_with("qwen/") {
             // the picture model answers at once, without thinking first
             body["reasoning_effort"] = serde_json::json!("none");
+            if body.get("tools").is_some() {
+                body["reasoning_format"] = serde_json::json!("hidden");
+            }
         }
         let (status, v) = post_json(&url, &headers, &body, cancel)?;
         if let Some(e) = v.pointer("/error/message").and_then(|m| m.as_str()) {
             let low = e.to_ascii_lowercase();
             let limited = status == Some(429) || low.contains("rate limit") || low.contains("rate_limit");
             let gone = low.contains("does not exist") || low.contains("decommissioned") || low.contains("not found");
-            if (limited || gone) && at + 1 < chain.len() {
+            if (limited || gone) && at + 1 < chain.len() && !looked {
                 at += 1;
                 crate::log!("siri: {model} cannot answer now ({e}); asking {} instead", chain[at]);
                 model = chain[at];
                 continue;
             }
-            if limited && !pics.is_empty() {
+            if limited && (!pics.is_empty() || looked) {
                 return Err(ChatErr {
                     msg: "Today's picture allowance on Groq is used up. Ask without the picture, or try again later."
                         .into(),
@@ -2190,6 +2536,7 @@ fn groq_chat(
             };
         }
         messages.push(serde_json::json!({ "role": "assistant", "content": text, "tool_calls": calls }));
+        let mut screen_pic: Option<Att> = None;
         for c in &calls {
             let id = c.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
             let name = c.pointer("/function/name").and_then(|n| n.as_str()).unwrap_or("").to_string();
@@ -2198,8 +2545,51 @@ fn groq_chat(
                 .and_then(|a| a.as_str())
                 .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
                 .unwrap_or(serde_json::Value::Null);
-            let out = run_tool(&name, &args, index.unwrap_or(&[]));
-            messages.push(serde_json::json!({ "role": "tool", "tool_call_id": id, "content": out.to_string() }));
+            let out = if name == "look_at_screen" {
+                looked = true;
+                match screen_att() {
+                    Some(a) => {
+                        screen_pic = Some(a);
+                        serde_json::json!({ "ok": "The picture of the user's screen comes in the next message." })
+                    }
+                    None => serde_json::json!({ "error": "No picture of the screen is available right now." }),
+                }
+            } else if name == "web_search" && wmode == web::Mode::Tavily {
+                let r = web::search(args.get("query").and_then(|q| q.as_str()).unwrap_or(""), cancel);
+                let off = web::note_result(&r);
+                match r {
+                    Ok(v) => {
+                        web_hit = true;
+                        v
+                    }
+                    Err(e) => {
+                        if off {
+                            // Tavily is used up (or refused the key): the same question goes to gpt-oss-120b with
+                            // Groq's browser search
+                            crate::log!(
+                                "siri: Tavily cannot be used now; asking {} with the browser search",
+                                web::FALLBACK_MODEL
+                            );
+                            return groq_chat(cfg, key, system, history, question, atts, index, cancel);
+                        }
+                        web::error_json(&e)
+                    }
+                }
+            } else if web::locked(wmode, web_hit) && !web::SAFE_TOOLS.contains(&name.as_str()) {
+                // (a tool the model was not even offered: web text is in play)
+                serde_json::json!({ "error": "That tool is off while web pages are being read. Ask again without the web." })
+            } else {
+                run_tool(&name, &args, index.unwrap_or(&[]))
+            };
+            messages.push(serde_json::json!({ "role": "tool","tool_call_id": id, "content": out.to_string() }));
+        }
+        // the screen Siri asked to see: a picture in a message of its own (a tool's answer can only be words)
+        if let Some(a) = screen_pic.take() {
+            let url = format!("data:{};base64,{}", a.mime, b64(&a.data));
+            messages.push(serde_json::json!({ "role": "user", "content": [
+                { "type": "text", "text": "(The picture of my screen, as you asked.)" },
+                { "type": "image_url", "image_url": { "url": url } }
+            ]}));
         }
     }
     Err(ChatErr { msg: "Groq took too many steps.".into(), busy: false })
@@ -2283,9 +2673,35 @@ pub(super) fn spawn_ai_att(
         if media.iter().any(|a| !a.mime.starts_with("image/")) && provs.iter().all(|p| p.0) {
             question.push_str("\n\n(The user attached a file you cannot read here; say so if it matters.)");
         }
-        // the files are part of the message: the model must not go looking for them on the PC
-        let system = if media.is_empty() && texts.is_empty() {
+        // "Let Siri see your screen": the picture of the screen goes with the question (it does not change who answers,
+        // and it is not taken for a picture the user attached); not with Groq's searching model, which cannot see
+        let user_atts = !media.is_empty() || !texts.is_empty();
+        let mut media = media;
+        // (the screen button: the picture goes with this question for sure; without it Siri looks by itself, with the
+        // look_at_screen tool, only when the question is about the screen)
+        let forced = SCREEN_ONCE.swap(false, Relaxed);
+        SCREEN_TOOL.with(|t| t.set(cfg.see_screen && !user_atts && !forced));
+        let screen_on = forced
+            && !user_atts
+            && web::mode() != web::Mode::Browser
+            && match screen_att() {
+                Some(a) => {
+                    media.push(a);
+                    true
+                }
+                None => false,
+            };
+        let system = if screen_on {
+            format!(
+                "{system} A small picture of the user's screen, taken just before they asked, is attached. Use it when \
+                 the question is about what is on the screen or what they are working on; otherwise ignore it and do \
+                 not mention it."
+            )
+        } else {
             system
+        };
+        // the files are part of the message: the model must not go looking for them on the PC
+        let system = if !user_atts {system
         } else {
             format!(
                 "{system} The user attached file(s) straight to this message: pictures, PDFs and media are part of \
@@ -2303,7 +2719,10 @@ pub(super) fn spawn_ai_att(
             result = if *groq {
                 groq_chat(&cfg, key, &system, &history, &question, &media, index_ref, &cancel)
             } else {
-                gemini_chat(&cfg, key, &system, &history, &question, &media, index_ref, &cancel)
+                {
+                    web::begin_turn();
+                    gemini_chat(&cfg, key, &system, &history, &question, &media, index_ref, &cancel)
+                }
             };
             if cancel.load(Relaxed) {
                 return;
@@ -2316,6 +2735,7 @@ pub(super) fn spawn_ai_att(
         match result {
             Err(e) => write(&|sh: &mut AiShared| sh.err = Some(e.msg.clone())),
             Ok(answer) => {
+                let answer = web::finish(&web::ensure_picture(&question, &answer));
                 write(&|sh: &mut AiShared| sh.text.push_str(&answer));
                 write(&|sh: &mut AiShared| sh.done = true);
             }
@@ -2985,6 +3405,8 @@ thread_local! {
     /// (pixels), for the window that grows out of it.
     static GRAB: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     static CARD_PX: std::cell::Cell<[i32; 4]> = const { std::cell::Cell::new([0; 4]) };
+    /// The pointer is on the grabber (it widens and brightens).
+    static GRAB_HOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The point is on the card's grabber.
@@ -2995,6 +3417,7 @@ fn grab_hit(x: f32, y: f32) -> bool {
 
 /// The thin line of light along the lower edge of the launcher's glass (iOS 27): brightest in the middle,
 /// fading out toward the corners, faintly cool.
+#[allow(dead_code)]
 fn edge_glint(p: &mut Painter, r: Rect, rad: f32, k: f32) {
     let (x0, x1) = (r.x + rad, r.right() - rad);
     if k <= 0.01 || x1 - x0 < 8.0 {
@@ -3009,6 +3432,133 @@ fn edge_glint(p: &mut Painter, r: Rect, rad: f32, k: f32) {
     }
 }
 
+/// Where the black ends: the share of the height at which it has faded out to clear glass (the launcher, its results,
+/// Siri's card and Siri's window).
+const BLACK_END: f32 = 0.38;
+/// How much dark tint Siri's card and window keep under the clear part, so their words stay easy to read over a bright
+/// background (0 for fully clear glass).
+const SIRI_FLOOR: f32 = 0.22;
+
+/// A cool white frost for the bar's clear glass: nothing down to 28% of the height, then rising smoothly to `a` at the
+/// bottom, so over a dark or empty screen the bar still reads as frosted glass instead of black.
+fn frost_fade(a: f32) -> [(f32, Color); 8] {
+    let from = 0.28;
+    let mut out = [(0.0, Color::rgba(0.80, 0.86, 1.0, 0.0)); 8];
+    out[1] = (from, Color::rgba(0.80, 0.86, 1.0, 0.0));
+    for i in 0..6 {
+        let u = (i + 1) as f32 / 6.0;
+        let s = u * u * (3.0 - 2.0 * u);
+        out[2 + i] = (from + (1.0 - from) * u, Color::rgba(0.80, 0.86, 1.0, a * s));
+    }
+    out
+}
+
+/// Black at the top that fades out to clear glass: solid `top` down to `hold` (a share of the height), then a smooth
+/// fall to `floor` at `end`, and `floor` below that. Eight stops, the most one gradient takes.
+fn black_fade(top: f32, hold: f32, end: f32, floor: f32) -> [(f32, Color); 8] {
+    let end = end.clamp(0.1, 0.95);
+    let hold = hold.clamp(0.0, end - 0.05);
+    let mut out = [(0.0, Color::rgba(0.0, 0.0, 0.0, top)); 8];
+    out[1] = (hold, Color::rgba(0.0, 0.0, 0.0, top));
+    for i in 0..6 {
+        let u = (i + 1) as f32 / 6.0;
+        let s = u * u * (3.0 - 2.0 * u);
+        out[2 + i] = (hold + (end - hold) * u, Color::rgba(0.0, 0.0, 0.0, top + (floor - top) * s));
+    }
+    out
+}
+
+/// A soft jelly ease (0 - 1 in): a smooth start, one small overshoot near the end, settled exactly at 1.
+fn soft_jelly(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let x = 1.0 - (-3.6 * t).exp() * ((5.0 * t).cos() + 0.72 * (5.0 * t).sin());
+    let s = ((t - 0.75) / 0.25).clamp(0.0, 1.0);
+    let s = s * s * (3.0 - 2.0 * s);
+    x + (1.0 - x) * s
+}
+
+/// The cyan light along the sides and lower corners of the launcher's bar (the iOS 27 video): the glass bends the
+/// light of what is behind it, so its edge glows, brightest at the lower corners and fading up the sides.
+#[allow(dead_code)]
+fn bar_glow(p: &mut Painter, r: Rect, rad: f32, k: f32) {
+    if k <= 0.01 || r.w < 60.0 || r.h < 24.0 {
+        return;
+    }
+    const N: usize = 7;
+    // layers from the bottom up, so the light builds toward the lower edge
+    for j in 0..4 {
+        let band = r.h * (0.80 - 0.17 * j as f32);
+        p.push_clip(Rect::new(r.x - 2.0, r.bottom() - band, r.w + 4.0, band + 2.0));
+        for i in 0..N {
+            let f = 1.0 - i as f32 / N as f32;
+            let inset = 0.9 + i as f32 * 1.5;
+            p.stroke_rounded(
+                r.inset(inset),
+                (rad - inset).max(2.0),
+                1.7,
+                Color::rgba(0.42, 0.80, 1.0, 0.034 * f * f * k),
+            );
+        }
+        p.pop_clip();
+    }
+}
+
+/// How far down (in dips) the grabber has to be pulled before letting go opens the conversation's window.
+const GRAB_OPEN: f32 = 44.0;
+
+thread_local! {
+    /// The grabber being pulled down: where the pointer went down (y) and how far it has gone since (dips).
+    static GRAB_DRAG: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    /// How far the card is pulled down (dips), how fast it springs back, and the last frame's time.
+    static GRAB_PULL: std::cell::Cell<(f32, f32, Option<Instant>)> =
+        const { std::cell::Cell::new((0.0, 0.0, None)) };
+    /// How much the grabber has swollen (0 - 1, eased) and the last frame's time.
+    static GRAB_K: std::cell::Cell<(f32, Option<Instant>)> = const { std::cell::Cell::new((0.0, None)) };
+}
+
+/// How far the card is pulled down now: with the pointer while the grabber is held, and a soft spring back to its
+/// place once it is let go (true while it is still moving).
+fn grab_pull_step() -> (f32, bool) {
+    if GRAB_DRAG.with(|g| g.get().is_some()) {
+        return (GRAB_PULL.with(|c| c.get().0), false);
+    }
+    GRAB_PULL.with(|c| {
+        let (mut x, mut v, last) = c.get();
+        if x == 0.0 && v == 0.0 {
+            return (0.0, false);
+        }
+        let now = Instant::now();
+        let mut left = last.map_or(0.0, |l: Instant| now.duration_since(l).as_secs_f32()).min(0.05);
+        while left > 0.0 {
+            let h = left.min(0.004);
+            left -= h;
+            let acc = -170.0 * x - 17.0 * v;
+            v += acc * h;
+            x += v * h;
+        }
+        if x.abs() < 0.05 && v.abs() < 0.5 {
+            c.set((0.0, 0.0, None));
+            return (0.0, false);
+        }
+        c.set((x, v, Some(now)));
+        (x, true)
+    })
+}
+
+/// The grabber's swell, eased toward `goal` (0 - 1) by the time since the last frame (true while it still moves).
+fn grab_k(goal: f32) -> (f32, bool) {
+    GRAB_K.with(|c| {
+        let (k, last) = c.get();
+        let now = Instant::now();
+        let dt = last.map_or(0.0, |l: Instant| now.duration_since(l).as_secs_f32()).min(0.1);
+        let k = k + (goal - k) * (1.0 - (-dt * 9.0).exp());
+        let moving = (goal - k).abs() > 0.01;
+        c.set((k, if moving { Some(now) } else { None }));
+        (k, moving)
+    })
+}
+
+#[allow(dead_code)]
 fn fade8(top: f32, bot: f32, hold: f32) -> [(f32, Color); 8] {
     let mut out = [(0.0, Color::rgba(0.0, 0.0, 0.0, top)); 8];
     for (i, s) in out.iter_mut().enumerate() {
@@ -3130,7 +3680,10 @@ fn b64(d: &[u8]) -> String {
 fn plain(s: &str) -> String {
     s.replace("**", "")
         .lines()
-        .filter(|l| !l.trim_start().starts_with("[[image:"))
+        .filter(|l| {
+            let t = l.trim_start().to_ascii_lowercase();
+            !(t.starts_with("[[image") || t.starts_with("[image:"))
+        })
         .map(|l| {
             let t = l.trim_start();
             if let Some(r) = t.strip_prefix("* ").or_else(|| t.strip_prefix("- ")) {
@@ -3239,6 +3792,12 @@ fn glass_lip(p: &mut Painter, r: Rect, rad: f32, k: f32) {
 /// top, violet in the middle, warm at the bottom), then slowly shrinks back, so the ring only looks as if it turns
 /// (`spin` is where the swell is, 0 - 1; `k` the size).
 fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, spin: f32, k: f32) {
+    dots_in(p, cx, cy, ring, spin, k, 1.0);
+}
+
+/// The same dots as they come in (`reveal` 0 - 1): the first dot shows alone, then the others grow out of it one
+/// after another and spread out to their places on the ring. At 1 it is exactly the ring `dots` draws.
+fn dots_in(p: &mut Painter, cx: f32, cy: f32, ring: f32, spin: f32, k: f32, reveal: f32) {
     const N: usize = 7;
     const G: usize = 8;
     let base = p.alpha;
@@ -3278,8 +3837,14 @@ fn dots(p: &mut Painter, cx: f32, cy: f32, ring: f32, spin: f32, k: f32) {
         let lit = if d < 0.95 { 0.5 + 0.5 * (std::f32::consts::PI * d / 0.95).cos() } else { 0.0 };
         // a big dot also sits a touch further out, as in the video
         let rad = ring * (1.0 + 0.06 * lit);
-        let (dx, dy) = (cx + rad * ang.sin(), cy - rad * ang.cos());
-        let size = (1.35 + 1.45 * lit) * k;
+        // coming in: how far this dot has grown out of the first one (a smooth 0 - 1)
+        let rv = ((reveal.clamp(0.0, 1.0) * (N as f32 + 2.0) - i as f32) / 2.0).clamp(0.0, 1.0);
+        let rv = rv * rv * (3.0 - 2.0 * rv);
+        if rv <= 0.0 {
+            continue;
+        }
+        let (dx, dy) = (cx + rad * ang.sin() * rv, cy - rad * ang.cos() * rv);
+        let size = (1.35 + 1.45 * lit) * k * rv;
         // trading places: off the ring toward its spot in the column (or off to the right), and back
         let (dx, dy, size, lit) = if trade >= 0.0 {
             let s = (trade - 0.04 * i as f32).clamp(0.0, 1.0);
@@ -3820,13 +4385,109 @@ pub(crate) fn chat_when(at: u64) -> String {
     }
 }
 
+thread_local! {
+    /// The buttons that are lenses of clear glass this frame: (centre x, centre y, radius, how far in 0 - 1).
+    static LENS: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How far the buttons have turned into clear glass (eased), and the last frame's time.
+    static LENS_K: std::cell::Cell<(f32, Option<Instant>)> = const { std::cell::Cell::new((0.0, None)) };
+    /// When each button last did its job (copy, ask again, attach, ...), for its little animation.
+    static BTN_AT: std::cell::RefCell<Vec<(&'static str, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A button did its job just now: its animation starts.
+pub(super) fn btn_fire(id: &'static str) {
+    BTN_AT.with(|b| {
+        let mut b = b.borrow_mut();
+        b.retain(|(k, _)| *k != id);
+        b.push((id, Instant::now()));
+    });
+}
+
+/// How long ago (seconds) a button did its job (a large number when it has not lately).
+pub(super) fn btn_age(id: &str) -> f32 {
+    BTN_AT.with(|b| b.borrow().iter().find(|(k, _)| *k == id).map_or(99.0, |(_, t)| t.elapsed().as_secs_f32()))
+}
+
+/// A button's animation is still running.
+pub(super) fn btn_moving() -> bool {
+    BTN_AT.with(|b| b.borrow().iter().any(|(_, t)| t.elapsed().as_secs_f32() < 1.5))
+}
+
+/// A press: the button dips and springs back with a small wobble (1 at rest).
+pub(super) fn btn_press(age: f32) -> f32 {
+    if !(0.0..0.6).contains(&age) {
+        return 1.0;
+    }
+    let t = age / 0.6;
+    1.0 - 0.13 * (-4.0 * t).exp() * (14.0 * t + 0.4).cos() * (1.0 - t)
+}
+
+/// A rise and fall (0 - 1 - 0) over `d` seconds from `age`.
+pub(super) fn btn_bump(age: f32, d: f32) -> f32 {
+    if !(0.0..d).contains(&age) {
+        return 0.0;
+    }
+    (std::f32::consts::PI * age / d).sin()
+}
+
+/// Eases the buttons' clear glass in once everything has settled, and drops it at once otherwise: how far in (0 - 1),
+/// and whether it is still moving.
+fn lens_step(settled: bool) -> (f32, bool) {
+    LENS_K.with(|c| {
+        let (v, last) = c.get();
+        let now = Instant::now();
+        let dt = last.map_or(0.0, |l: Instant| now.duration_since(l).as_secs_f32()).min(0.1);
+        let v = if settled { (v + dt / 0.28).min(1.0) } else { 0.0 };
+        c.set((v, Some(now)));
+        (v * v * (3.0 - 2.0 * v), settled && v < 1.0)
+    })
+}
+
+/// How far the button at (cx, cy) is a lens of clear glass this frame (0 = the dark glass of before).
+fn lens_at(cx: f32, cy: f32) -> f32 {
+    LENS.with(|l| l.borrow().iter().find(|e| (e.0 - cx).abs() < 2.0 && (e.1 - cy).abs() < 2.0).map_or(0.0, |e| e.3))
+}
+
+/// The white light on a lens's rim: brightest at the top right and the bottom left (as the launcher's other glass),
+/// fading to nothing between, and a faint line all the way round.
+pub(super) fn lens_rims(p: &mut Painter, cx: f32, cy: f32, rad: f32, k: f32) {
+    if k <= 0.01 || rad < 3.0 {
+        return;
+    }
+    for (mid, span, peak) in [(-45.0f32, 70.0f32, 0.85f32), (135.0, 70.0, 0.60)] {
+        const N: usize = 20;
+        let rr_ = rad - 0.7;
+        for i in 0..N {
+            let (f0, f1) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
+            let fm = (f0 + f1) * 0.5;
+            let fall = 1.0 - (2.0 * fm - 1.0).abs();
+            let al = peak * fall * fall * k;
+            if al < 0.01 {
+                continue;
+            }
+            let (a_0, a_1) = ((mid - span + 2.0 * span * f0).to_radians(), (mid - span + 2.0 * span * f1).to_radians());
+            p.line(
+                cx + rr_ * a_0.cos(),
+                cy + rr_ * a_0.sin(),
+                cx + rr_ * a_1.cos(),
+                cy + rr_ * a_1.sin(),
+                1.5,
+                Color::white(al),
+            );
+        }
+    }
+    p.stroke_circle(cx, cy, rad - 0.5, 1.0, Color::white(0.12 * k));
+}
+
 /// A round button of dark glass: it blurs what is behind it (the blurred copy of the screen, when there is one),
 /// goes from black at the top to dark grey at the bottom, and has a white rim at the top right and the bottom left
 /// that fades away along the edge. A soft shadow sits under it.
 fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32, rad: f32) {
+    // a button that is a lens of clear glass (see `lens_at`) lets its light blur and its bend show
+    let lk = lens_at(cx, cy);
     for (i, a) in [0.20f32, 0.13, 0.07].iter().enumerate() {
         let g = i as f32 * 1.6;
-        p.fill_circle(cx, cy + 1.6 + g * 0.8, rad + 0.5 + g, Color::rgba(0.0, 0.0, 0.0, *a));
+        p.fill_circle(cx, cy + 1.6 + g * 0.8, rad + 0.5 + g, Color::rgba(0.0, 0.0, 0.0, *a * (1.0 - 0.8 * lk)));
     }
     let r = Rect::centered(cx, cy, rad * 2.0, rad * 2.0);
     let glass = if let Some(i) = img {
@@ -3835,7 +4496,12 @@ fn disc(p: &mut Painter, img: Option<&ImageData>, whole: Rect, cx: f32, cy: f32,
     } else {
         false
     };
-    p.fill_circle(cx, cy, rad, Color::rgba(0.05, 0.05, 0.06, if glass { 0.78 } else { 0.96 }));
+    let dark = if glass { 0.78 } else { 0.96 };
+    p.fill_circle(cx, cy, rad, Color::rgba(0.05, 0.05, 0.06, dark + (0.30 - dark) * lk));
+    if lk > 0.01 {
+        p.fill_circle(cx, cy, rad, Color::white(0.05 * lk));
+        lens_rims(p, cx, cy, rad, lk);
+    }
     p.stroke_circle(cx, cy, rad - 0.5, 1.0, Color::white(0.05));
     // the two rims: brightest at the middle of the arc, fading to nothing at both ends
     for (mid, span, peak) in [(-45.0f32, 62.0f32, 0.62f32), (135.0, 62.0, 0.46)] {
@@ -3983,7 +4649,8 @@ fn mic(p: &mut Painter, x: f32, y: f32, k: f32, pulse: f32) -> Rect {
             p.fill_circle(x, y, r, Color::white((0.05 * t * t + 0.02 * pulse) * k));
         }
     }
-    let size = 22.0 * (1.0 + 0.12 * b);
+    // (pressed: it dips and springs back)
+    let size = 22.0 * (1.0 + 0.12 * b) * btn_press(btn_age("mic"));
     p.icon(Icon::Mic, Rect::centered(x, y, size, size), Color::white(0.55 + 0.43 * k));
     Rect::centered(x, y, 36.0, 36.0)
 }
@@ -4308,13 +4975,8 @@ impl Launcher {
         let s = &mut self.sp;
         // the words of the capsule change over: the old ones rise away, the new ones come up from below
         if s.phase == Phase::Working {
-            let want = if s.t_work < 1.6 {
-                0
-            } else if s.t_work < 3.4 {
-                1
-            } else {
-                2
-            };
+            // "Working", then "Looking into it", "Going over results", "Working" again, ... while it waits
+            let want = if s.t_work < 1.6 { 0 } else { [1usize, 2, 0][((s.t_work - 1.6) / 1.9) as usize % 3] };
             if want != s.label {
                 s.label_prev = s.label;
                 s.label = want;
@@ -4367,7 +5029,7 @@ impl Launcher {
             let closing = target <= 6.0 && s.sh > 6.0;
             if closing {
                 // closing is the opening backwards: it keeps its size and fades away, then it is gone
-                s.pk = (s.pk - dt / 0.18).max(0.0);
+                s.pk = (s.pk - dt / 0.26).max(0.0);
             } else {
                 if s.sh < 6.0 && target > 6.0 {
                     s.sh = target;
@@ -4375,7 +5037,7 @@ impl Launcher {
                     s.pk = 0.0;
                     s.ghost.clear();
                 }
-                s.pk = (s.pk + dt / 0.22).min(1.0);
+                s.pk = (s.pk + dt / 0.40).min(1.0);
             }
             let keep = s.sh;
             // the results panel is a spring: it overshoots a little when it opens and settles
@@ -4407,7 +5069,10 @@ impl Launcher {
             s.label_t = logic::follow(s.label_t, 1.0, dt, 6.0, 0.004);
             s.a_look = logic::follow(s.a_look, alk, dt, 12.0, 0.004);
             spring_k(&mut s.top, &mut s.vt, t, dt, sk, sd);
-            spring_k(&mut s.w, &mut s.vw, w, dt, sk, sd);
+            // (on its way to the orb the bar gets thin first and narrows after, as in the video)
+            let to_orb = s.voice.is_some() && s.phase == Phase::Find;
+            let (wk, wd) = if to_orb { (sk * 0.45, sd * 0.68) } else { (sk, sd) };
+            spring_k(&mut s.w, &mut s.vw, w, dt, wk, wd);
             spring_k(&mut s.h, &mut s.vh, h, dt, sk, sd);
             s.a_find = logic::follow(s.a_find, af, dt, fr, 0.004);
             s.a_work = logic::follow(s.a_work, aw, dt, if morph { 14.0 } else { fr }, 0.004);
@@ -4424,7 +5089,7 @@ impl Launcher {
         }
         s.ans_len = len;
         if s.phase == Phase::Siri {
-            let speed = (380.0f32).max((s.ans_h - s.ans_n) * 2.6);
+            let speed = (150.0f32).max((s.ans_h - s.ans_n) * 0.8);
             s.ans_n = (s.ans_n + speed * dt).min(s.ans_h + REVEAL_EDGE);
         } else if s.phase != Phase::Working {
             s.ans_n = 1.0e6;
@@ -4469,26 +5134,9 @@ impl Launcher {
         }
         if self.ai.state == AiState::Done {
             self.sp_found();
-            // the picture that goes with the answer, fetched in the background
-            if let Some(tag) = pic_tag(&self.ai.text) {
-                let fresh = ANS_PIC.lock().map(|g| g.as_ref().map(|x| x.0 != tag).unwrap_or(true)).unwrap_or(false);
-                if fresh {
-                    if let Ok(mut g) = ANS_PIC.lock() {
-                        *g = Some((tag.clone(), None));
-                    }
-                    let hw = SendHwnd::new(self.hwnd);
-                    let _ = std::thread::Builder::new().name("siri-picture".into()).spawn(move || {
-                        let img = fetch_pic(&tag);
-                        if let Ok(mut g) = ANS_PIC.lock() {
-                            if g.as_ref().is_some_and(|x| x.0 == tag) {
-                                *g = Some((tag, img));
-                            }
-                        }
-                        unsafe {
-                            let _ = PostMessageW(Some(hw.hwnd()), WM_AI, WPARAM(0), LPARAM(0));
-                        }
-                    });
-                }
+            // the pictures that go with the answer (up to three), fetched in the background
+            for tag in pic_tags(&self.ai.text) {
+                pic_request(&tag, self.hwnd);
             }
         }
         if self.ai.state == AiState::Done && !self.sp.bubble.is_empty() {
@@ -5752,6 +6400,15 @@ impl Launcher {
     pub(super) fn sp_down(&mut self, lp: LPARAM) {
         let (x, y) = self.pt(lp);
         self.sp.press = None;
+        // the card's grabber: pressing it starts a pull down (a click on it alone does nothing)
+        if self.sp.phase == Phase::Siri && grab_hit(x, y) {
+            GRAB_DRAG.with(|g| g.set(Some((y, 0.0))));
+            GRAB_PULL.with(|g| g.set((0.0, 0.0, Some(Instant::now()))));
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.hwnd);
+            }
+            return;
+        }
         if self.sp.phase == Phase::Find && self.sp_panel() == Panel::Hits {
             if let Some(i) = self.sp_row_at(x, y) {
                 self.sp.press = Some((x, y, i));
@@ -5821,6 +6478,15 @@ impl Launcher {
     /// The pointer moved: the row under it is the chosen one.
     pub(super) fn sp_move(&mut self, gfx: &Gfx, lp: LPARAM) {
         let (x, y) = self.pt(lp);
+        // pulling the grabber down: the card follows (with some resistance)
+        if let Some((y0, _)) = GRAB_DRAG.with(|g| g.get()) {
+            let dy = (y - y0).max(0.0);
+            GRAB_DRAG.with(|g| g.set(Some((y0, dy))));
+            let pull = 38.0 * (1.0 - (-dy / 38.0).exp());
+            GRAB_PULL.with(|g| g.set((pull, 0.0, Some(Instant::now()))));
+            self.draw(gfx);
+            return;
+        }
         if self.sp.kmenu {
             // the swell follows the pointer along the thread
             if let Some(i) = self.sp.kbeads.iter().position(|r| r.contains(x, y)) {
@@ -5869,6 +6535,13 @@ impl Launcher {
             return;
         }
         self.mouse = (x, y);
+        // the card's grabber lights up under the pointer
+        if self.sp.phase == Phase::Siri {
+            let gh = grab_hit(x, y);
+            if GRAB_HOT.with(|g| g.replace(gh)) != gh {
+                self.draw(gfx);
+            }
+        }
         if let Some(i) = self.sp_row_at(x, y) {
             match self.sp_panel() {
                 Panel::Cats if self.sp.csel != i => {
@@ -5893,6 +6566,28 @@ impl Launcher {
         let (x, y) = self.pt(lp);
         let hot = self.sp.hot;
         self.sp.press = None;
+        // the grabber let go: pulled far enough, the conversation moves into its own window; if not, the card springs
+        // back (a click on the grabber alone does nothing)
+        if let Some((_, dy)) = GRAB_DRAG.with(|g| g.take()) {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+            if dy >= GRAB_OPEN {
+                let mut convo = self.sp.convo.clone();
+                if !self.sp.bubble.is_empty() && !self.ai.text.is_empty() {
+                    convo.push((self.sp.bubble.clone(), self.ai.text.clone()));
+                }
+                let comp = self.host.compositor.clone();
+                siri::grow_from(CARD_PX.with(|k| k.get()));
+                siri::open(gfx, &comp, &self.cfg.gemini, convo, self.sp.chat_id, false, self.scale);
+                GRAB_PULL.with(|g| g.set((0.0, 0.0, None)));
+                self.hide();
+                return;
+            }
+            self.draw(gfx);
+            self.kick();
+            return;
+        }
         if self.sp.quiet.is_some_and(|t| t.elapsed().as_millis() < 300) {
             return;
         }
@@ -5950,6 +6645,7 @@ impl Launcher {
             }
         }
         if self.sp.phase == Phase::Siri && hot.plus.w > 0.0 && hot.plus.contains(x, y) {
+            btn_fire("plus");
             self.sp_attach_pick(gfx);
             return;
         }
@@ -5968,7 +6664,17 @@ impl Launcher {
             self.draw(gfx);
             return;
         }
+        // the screen button: on for the next question (or off again)
+        let sbtn = SCREEN_BTN.with(|b| b.get());
+        if self.sp.phase == Phase::Siri && sbtn.w > 0.0 && sbtn.contains(x, y) {
+            let (wx, wy, ww, wh) = self.win_px;
+            screen_btn_press(wx + ww / 2, wy + wh / 2);
+            self.kick();
+            self.draw(gfx);
+            return;
+        }
         if hot.mic.contains(x, y) && matches!(self.sp.phase, Phase::Find | Phase::Siri) {
+            btn_fire("mic");
             self.sp_voice_toggle();
             self.draw(gfx);
             return;
@@ -5985,9 +6691,11 @@ impl Launcher {
             Phase::Working => {}
             Phase::Siri => {
                 if hot.close.contains(x, y) {
+                    btn_fire("close");
                     self.hide();
                     return;
-                } else if hot.expand.contains(x, y) || grab_hit(x, y) {
+                } else if hot.expand.contains(x, y) {
+                    btn_fire("expand");
                     // the whole conversation moves into a window of its own
                     let mut convo = self.sp.convo.clone();
                     if !self.sp.bubble.is_empty() && !self.ai.text.is_empty() {
@@ -6004,9 +6712,11 @@ impl Launcher {
                     self.sp_open_found(i);
                     return;
                 } else if hot.copy.contains(x, y) && hot.area.contains(x, y) {
+                    btn_fire("copy");
                     clip::set_text(self.hwnd, &self.ai.text);
                 } else if hot.again.contains(x, y) && hot.area.contains(x, y) && self.ai.state != AiState::Waiting {
                     // the same question once more (the old answer is replaced, not kept)
+                    btn_fire("again");
                     self.query = std::mem::take(&mut self.sp.bubble);
                     self.sp_ask();
                 }
@@ -6201,6 +6911,20 @@ impl Launcher {
             .map(|h| actions(h)[0].label().trim_end_matches('\u{2026}').to_string())
             .unwrap_or_else(|| "Open".to_string());
         let shape = Rect::new(cx - self.sp.w * 0.5, self.sp.top, self.sp.w, self.sp.h);
+        // the grabber: the card is pulled down with it while it is held, and springs back when it is let go
+        let (grab_pull, grab_moving) = if self.sp.phase == Phase::Siri {
+            grab_pull_step()
+        } else {
+            GRAB_DRAG.with(|g| g.set(None));
+            GRAB_PULL.with(|g| g.set((0.0, 0.0, None)));
+            (0.0, false)
+        };
+        let grab_goal = if GRAB_DRAG.with(|g| g.get().is_some()) || GRAB_HOT.with(|g| g.get()) { 1.0 } else { 0.0 };
+        let (grab_k_now, grab_k_moving) = grab_k(grab_goal);
+        if grab_moving || grab_k_moving {
+            self.kick();
+        }
+        let shape = Rect::new(shape.x, shape.y, shape.w, (shape.h + grab_pull).max(1.0));
         // while it listens the pill is an orb: 0 - 1
         let orb_raw = if self.sp.phase == Phase::Find { self.sp.mk.clamp(0.0, 1.0) } else { 0.0 };
         let shape_r = (shape.h * 0.5).min(30.0 + (orb_d() * 0.5 + 7.0 - 30.0).max(14.0) * orb_raw);
@@ -6218,7 +6942,7 @@ impl Launcher {
             0.97 + 0.03 * pv
         } else {
             let t = self.sp.pk.clamp(0.0, 1.0);
-            0.72 + 0.28 * (1.0 - (-3.6 * t).exp() * (1.5 * std::f32::consts::PI * t).cos())
+            0.86 + 0.14 * soft_jelly(t)
         };
         // the whole launcher scales about the middle of the pill while it opens and closes
         let (ox, oy) = (cx, top_y() + PH * 0.5);
@@ -6241,6 +6965,46 @@ impl Launcher {
             }
             v
         };
+        // the buttons are lenses of clear glass (a very light blur of their own that bends at the edge, and white light
+        // on the rim) once the bar or the card has settled; while anything moves they stay the dark glass of before
+        let calm = (self.sp.vw.abs() + self.sp.vh.abs() + self.sp.vt.abs()) < 2.0;
+        // (rectangle, radius, whether it is cut out of the bar's or the card's black)
+        let mut lens: Vec<(Rect, f32, bool)> = Vec::new();
+        if self.live && self.open && e >= 0.999 && calm {
+            let last = self.sp.hot;
+            let near = |r: Rect, x: f32, y: f32| r.w > 0.0 && (r.cx() - x).abs() < 2.5 && (r.cy() - y).abs() < 2.5;
+            match self.sp.phase {
+                Phase::Find if self.sp.a_find >= 0.995 && orb_raw < 0.001 && self.sp.voice.is_none() => {
+                    let chip = Rect::new(cx - 54.0, shape.bottom() + 10.0, 108.0, 28.0);
+                    if self.sp.ck >= 0.995 && near(last.chip, chip.cx(), chip.cy()) {
+                        lens.push((chip, 14.0, false));
+                    }
+                }
+                Phase::Siri
+                    if self.sp.a_siri >= 0.995 && self.sp.a_work < 0.005 && grab_pull.abs() < 0.5 && !grab_moving =>
+                {
+                    let c = shape;
+                    lens.push((Rect::centered(c.x + 28.0, c.y + 28.0, 26.0, 26.0), 13.0, true));
+                    lens.push((Rect::centered(c.right() - 28.0, c.y + 28.0, 26.0, 26.0), 13.0, true));
+                    let iy = c.bottom() - 48.0;
+                    if !mini() {
+                        lens.push((Rect::centered(c.x + 40.0, iy, 28.0, 28.0), 14.0, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (lens_k, lens_moving) = lens_step(!lens.is_empty());
+        if lens_moving || btn_moving() {
+            self.kick();
+        }
+        LENS.with(|l| {
+            let mut l = l.borrow_mut();
+            l.clear();
+            for (r, rad, _) in &lens {
+                l.push((r.cx(), r.cy(), *rad, lens_k));
+            }
+        });
         // (the glassy colour is given to the pieces of blur when the launcher opens, see `renew_glass`)
         // the old two rounded blurs are not used by this look any more (they could stay black or clear after Windows'
         // compositor had trouble, while the top bar's pieces of blur kept working): hidden
@@ -6264,7 +7028,17 @@ impl Launcher {
             let own = if crate::glasscap::launcher_blur() > 0.0 { 4 } else { 0 };
             // the results' blur fades down: gently, or (the setting) all the way to a light blur
             let fade: u8 = if self.cfg.blur_fade_strong { 0x20 } else { 0x10 };
-            let styles: [u8; 2] = [if orb_raw > 0.5 { 3 } else { own }, own | fade];
+            let mut styles: Vec<u8> = vec![if orb_raw > 0.5 { 3 } else { own }, own | fade];
+            // the buttons' lenses (style 6) come after the bar's and the panel's pieces
+            if !lens.is_empty() {
+                while glass.len() < 2 {
+                    glass.push((Rect::default(), 0.0, 0.0));
+                }
+                for (r, rad, _) in &lens {
+                    glass.push((map(*r), rad * sc, e));
+                    styles.push(6);
+                }
+            }
             self.host.set_glass_styles(&styles);
             crate::glasscap::set_probe(self.hwnd.0 as isize);
             self.host.set_glass(&glass);
@@ -6416,7 +7190,7 @@ impl Launcher {
                     // how much lighter the slider makes the lower part (0 = the darkest, 1 = clear)
                     let lite = 1.0 - glass_k(self.cfg.blur_panel);
                     // iOS 27's results glass: clearly darker at the top, easing lighter toward the bottom
-                    let mut st = fade8(0.40 + 0.12 * light_bg, 0.14 + 0.10 * light_bg, 0.0);
+                    let mut st = black_fade(0.92, 0.04, BLACK_END, 0.08 + 0.12 * light_bg);
                     for s in st.iter_mut() {
                         // the slider clears the lower part (at zero the bottom is clear)
                         let k = s.0 * s.0 * (3.0 - 2.0 * s.0);
@@ -6672,23 +7446,38 @@ impl Launcher {
                 p.alpha = base * (lh / 40.0).clamp(0.0, 1.0);
                 p.pop_clip();
                 lit_rim(&mut p, pr, pan_r, (lh / 60.0).clamp(0.0, 1.0));
+
                 p.pop_local(pscale);
                 p.alpha = base_outer;
             }
 
             // -- the pill, the capsule and the card are one shape ------------------------------------------
             pane(&mut p, g_img, g_whole, g_native, shape, shape_r, 0.12);
-            if let Some(g) = p.path(|b| rr(b, shape, shape_r)) {
+            // (the buttons that are lenses are cut out of the black, so their own glass shows through)
+            let holes: Vec<(Rect, f32)> = lens.iter().filter(|l| l.2).map(|l| (l.0, l.1)).collect();
+            if let Some(g) = p.path(|b| {
+                rr(b, shape, shape_r);
+                for (hr, hrad) in &holes {
+                    b.smooth_rounded_rect_ccw(*hr, *hrad);
+                }
+            }) {
                 // solid black at the top, easing into clear glass toward the bottom with no visible seam
                 // (the orb clears its own bottom half: the shape under it does not darken it)
                 // iOS 27: solid black over the top half, then easing into see-through glass (about half dark at the
                 // very bottom); Siri's card stays black further down
-                let bot = (0.50 + (0.08 + 0.25 * light_bg) * card_t) * (1.0 - orb_raw);
-                let hold = 0.55 + 0.25 * card_t;
-                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &fade8(0.97, bot, hold));
+                // black at the top, fading out to clear (refracted, blurred) glass by the 38% mark; Siri's card keeps a
+                // little dark tint under its words
+                let floor = SIRI_FLOOR * card_t;
+                p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &black_fade(0.97, 0.05, BLACK_END, floor));
+                // and a light frost over the clear part (the bar only: the answer card stays as it is), so the glass
+                // never reads as black over a dark screen
+                let frost = (1.0 - card_t) * (1.0 - orb_raw) * (1.0 - 0.65 * light_bg);
+                if frost > 0.01 {
+                    p.fill_geometry_vgrad(&g, shape.y, shape.bottom(), &frost_fade(0.17 * frost));
+                }
             }
             lit_rim(&mut p, shape, shape_r, 1.0);
-            edge_glint(&mut p, shape, shape_r, 1.0 - orb_raw);
+            // (no light line under the glass: its edge stays clean)
 
             if orb_raw > 0.02 {
                 let live = if busy {
@@ -6782,8 +7571,16 @@ impl Launcher {
                         if mini() { vec![tail(&self.query, 34)] } else { wrap_query(&mut p, &self.query, &st, tw) };
                     let shown = &lines[lines.len().saturating_sub(Q_MAX_LINES)..];
                     Q_LINES.with(|c| c.set(shown.len().max(1)));
+                    // (asked: the words melt away into a blur as the bar becomes the capsule)
+                    let leave_blur =
+                        if self.sp.phase == Phase::Find { 0.0 } else { (1.0 - self.sp.a_find).clamp(0.0, 1.0) * 7.0 };
                     for (i, line) in shown.iter().enumerate() {
-                        p.text(line, Rect::new(tx, row.y + i as f32 * Q_LINE_H, tw, row.h), &st);
+                        let lr = Rect::new(tx, row.y + i as f32 * Q_LINE_H, tw, row.h);
+                        if leave_blur > 0.25 {
+                            p.text_blurred(line, lr, &st, leave_blur);
+                        } else {
+                            p.text(line, lr, &st);
+                        }
                     }
                     // the caret and the rest of the name follow the last line; the icon stays at the top
                     let top_cy = row.cy();
@@ -6919,7 +7716,15 @@ impl Launcher {
                     let k = glide(self.sp.ck);
                     let c = Rect::new(cx - 54.0, shape.bottom() + 10.0 - 8.0 * (1.0 - k), 108.0, 28.0);
                     p.alpha = base * a_find * k;
-                    p.fill_rounded(grow(c, 0.94 + 0.06 * pop(self.sp.ck)), 14.0, Color::rgba(0.10, 0.10, 0.11, 0.85));
+                    let lk = lens_at(c.cx(), c.cy());
+                    p.fill_rounded(
+                        grow(c, 0.94 + 0.06 * pop(self.sp.ck)),
+                        14.0,
+                        Color::rgba(0.10, 0.10, 0.11, 0.85 - 0.55 * lk),
+                    );
+                    if lk > 0.01 {
+                        lit_rim(&mut p, c, 14.0, lk);
+                    }
                     rim(&mut p, c, 14.0, 1.0);
                     p.text("Show Results", c, &TextStyle::new(12.0, Color::white(0.80)).center());
                     p.alpha = base * a_find;
@@ -6942,13 +7747,30 @@ impl Launcher {
                 let st = TextStyle::new(15.5, Color::white(0.92)).semibold();
                 let lx = shape.x + shape.h * 0.5 + 21.0;
                 p.push_clip(shape);
+                // when the words change, the old ones melt away into a blur and drift up, and the new ones come in one
+                // at a time out of a blur (the capsule eases to its new width meanwhile)
+                let changing = label != label_prev && label_t < 0.999 && t_rev > DISC_T + 0.6;
+                if changing {
+                    let fade = (1.0 - label_t * 2.2).max(0.0);
+                    if fade > 0.001 {
+                        p.alpha = base * a_work * fade;
+                        let (ow, _) = p.measure(&lt_old, &st);
+                        let r_old = Rect::new(lx, shape.y - 4.0 * label_t, ow + 12.0, shape.h);
+                        p.text_blurred(&lt_old, r_old, &st, 5.0 * label_t);
+                    }
+                }
                 let mut pre = String::new();
                 for (j, wd) in lt_new.split(' ').enumerate() {
                     if j > 0 {
                         pre.push(' ');
                     }
                     pre.push_str(wd);
-                    let r = ((t_rev - DISC_T - 0.05 - 0.14 * j as f32) / 0.32).clamp(0.0, 1.0);
+                    let r = if changing {
+                        (label_t - 0.25 - 0.12 * j as f32) / 0.35
+                    } else {
+                        (t_rev - DISC_T - 0.05 - 0.14 * j as f32) / 0.32
+                    };
+                    let r = r.clamp(0.0, 1.0);
                     let r = r * r * (3.0 - 2.0 * r);
                     if r <= 0.001 {
                         continue;
@@ -6956,7 +7778,13 @@ impl Launcher {
                     let (end, _) = p.measure(&pre, &st);
                     let (ww, _) = p.measure(wd, &st);
                     p.alpha = base * a_work * r;
-                    p.text(wd, Rect::new(lx + end - ww, shape.y + 3.0 * (1.0 - r), ww + 8.0, shape.h), &st);
+                    let wr = Rect::new(lx + end - ww, shape.y + 3.0 * (1.0 - r), ww + 8.0, shape.h);
+                    let blur = 4.0 * (1.0 - r);
+                    if blur > 0.3 {
+                        p.text_blurred(wd, wr, &st, blur);
+                    } else {
+                        p.text(wd, wr, &st);
+                    }
                 }
                 p.pop_clip();
                 p.alpha = base;
@@ -7128,14 +7956,20 @@ impl Launcher {
                 let bk = 0.55 + 0.45 * pop(a_siri);
                 let close = Rect::centered(c.x + 28.0, c.y + 28.0, 26.0, 26.0);
                 disc(&mut p, g_img, g_whole, close.cx(), close.cy(), 13.0 * bk);
-                p.icon(Icon::Close, grow(close.inset(7.0), bk), Color::white(0.85));
+                // closing: the cross turns a quarter round as the card goes
+                let xa = btn_age("close");
+                let xturn = if xa < 0.3 { 90.0 * (xa / 0.3) } else { 0.0 };
+                let prev = p.push_rotate(xturn, close.cx(), close.cy());
+                p.icon(Icon::Close, grow(close.inset(7.0), bk * btn_press(xa)), Color::white(0.85));
+                p.pop_local(prev);
                 let ex = Rect::centered(c.right() - 28.0, c.y + 28.0, 26.0, 26.0);
                 disc(&mut p, g_img, g_whole, ex.cx(), ex.cy(), 13.0 * bk);
                 {
                     // two corners pointing out
                     let (x, y) = (ex.cx(), ex.cy());
                     let w = Color::white(0.85);
-                    let m = bk;
+                    // opening the window: the corners push out
+                    let m = bk * (1.0 + 0.45 * btn_bump(btn_age("expand"), 0.35));
                     p.line(x + 1.0 * m, y - 1.0 * m, x + 5.0 * m, y - 5.0 * m, 1.4, w);
                     p.line(x + 5.0 * m, y - 5.0 * m, x + 5.0 * m, y - 1.5 * m, 1.4, w);
                     p.line(x + 5.0 * m, y - 5.0 * m, x + 1.5 * m, y - 5.0 * m, 1.4, w);
@@ -7145,10 +7979,20 @@ impl Launcher {
                 }
                 hot.close = close.expand(4.0);
                 hot.expand = ex.expand(4.0);
+                if self.cfg.gemini.see_screen {
+                    // (the screen goes with the questions: said quietly at the top of the card)
+                    p.text(
+                        "Siri can see your screen",
+                        Rect::new(c.x + 50.0, c.y + 18.0, c.w - 100.0, 20.0),
+                        &TextStyle::new(11.0, Color::white(0.45)).center(),
+                    );
+                }
                 // the grabber at the bottom (iOS 27): click it to open the whole conversation in its window
-                let gb = Rect::centered(c.cx(), c.bottom() - 10.0, 38.0, 4.5);
-                p.fill_rounded(gb, 2.25, Color::white(0.55));
-                GRAB.with(|g| g.set([gb.x - 14.0, gb.y - 9.0, gb.w + 28.0, gb.h + 18.0]));
+                // it swells smoothly under the pointer (and while it is held); where it can be grabbed stays the same
+                let gb = Rect::centered(c.cx(), c.bottom() - 10.0, 38.0 + 14.0 * grab_k_now, 4.5 + 1.5 * grab_k_now);
+                p.fill_rounded(gb, gb.h * 0.5, Color::white(0.55 + 0.40 * grab_k_now));
+                let gz = Rect::centered(c.cx(), c.bottom() - 10.0, 52.0, 6.0);
+                GRAB.with(|g| g.set([gz.x - 14.0, gz.y - 9.0, gz.w + 28.0, gz.h + 18.0]));
                 // where the card is on the screen (the window grows out of it)
                 let (cm, wp) = (map(c), self.win_px);
                 CARD_PX.with(|k| k.set([wp.0 + cm.x as i32, wp.1 + cm.y as i32, cm.w as i32, cm.h as i32]));
@@ -7168,9 +8012,7 @@ impl Launcher {
                 turns.push((self.sp.bubble.as_str(), plain(&self.ai.text)));
                 let bmax = area.w * 0.80;
                 // the picture for the newest answer (when its tag is the newest answer's and it has arrived)
-                let pic: Option<ImageData> = pic_tag(&self.ai.text).and_then(|t| {
-                    ANS_PIC.lock().ok().and_then(|g| g.as_ref().filter(|x| x.0 == t).and_then(|x| x.1.clone()))
-                });
+                let pics: Vec<ImageData> = pic_tags(&self.ai.text).iter().filter_map(|t| pic_ready(t)).collect();
                 const PIC_H: f32 = 120.0;
                 // first pass: how tall everything is
                 let mut sizes: Vec<(f32, f32, f32)> = Vec::with_capacity(turns.len());
@@ -7190,7 +8032,7 @@ impl Launcher {
                         + if bh > 0.0 { 14.0 } else { 0.0 }
                         + ah
                         + if last && done { 34.0 } else { 0.0 }
-                        + if last && pic.is_some() { PIC_H + 12.0 } else { 0.0 }
+                        + if last && !pics.is_empty() { PIC_H + 12.0 } else { 0.0 }
                         + if last && done && !found.is_empty() { 4.0 + found.len() as f32 * FROW } else { 0.0 }
                         + 16.0;
                 }
@@ -7207,18 +8049,22 @@ impl Launcher {
                 for (n, ((q, a), (bw, bh, ah))) in turns.iter().zip(&sizes).enumerate() {
                     let last = n + 1 == turns.len();
                     if *bh > 0.0 {
-                        let b = Rect::new(area.right() - bw, y, *bw, *bh);
+                        // the newest question comes in with the card: it rises out of a soft blur
+                        let kin = if last { a_siri.clamp(0.0, 1.0) } else { 1.0 };
+                        let b = Rect::new(area.right() - bw, y + 8.0 * (1.0 - kin), *bw, *bh);
                         p.fill_rounded(b, 16.0, Color::white(0.14));
                         rim(&mut p, b, 16.0, 0.6);
-                        p.text(q, Rect::new(b.x + 13.0, b.y + 9.0, b.w - 26.0, b.h - 12.0), &bub_st);
+                        let qr = Rect::new(b.x + 13.0, b.y + 9.0, b.w - 26.0, b.h - 12.0);
+                        if kin < 0.97 {
+                            p.text_blurred(q, qr, &bub_st, 4.0 * (1.0 - kin));
+                        } else {
+                            p.text(q, qr, &bub_st);
+                        }
                         y += bh + 14.0;
                     }
                     if last {
-                        if let Some(img) = pic.as_ref() {
-                            let w = (PIC_H * img.width as f32 / img.height.max(1) as f32).clamp(PIC_H * 0.8, area.w);
-                            let r = Rect::new(area.x, y, w, PIC_H);
-                            p.image(img, r, 14.0, 1.0);
-                            p.stroke_rounded(r.inset(0.5), 13.5, 1.0, Color::white(0.10));
+                        if !pics.is_empty() {
+                            draw_pic_strip(&mut p, &pics, area.x, y, area.w, PIC_H);
                             y += PIC_H + 12.0;
                         }
                     }
@@ -7234,29 +8080,8 @@ impl Launcher {
                             );
                         }
                     } else if last && reveal_px < *ah + REVEAL_EDGE {
-                        // shown down to the edge, then a few bands that fade out: a soft wipe from the top
-                        let ar = Rect::new(area.x, y, area.w, *ah);
-                        let a0 = p.alpha;
-                        let solid = (reveal_px - REVEAL_EDGE).max(0.0);
-                        if solid > 0.0 {
-                            p.push_clip(Rect::new(area.x - 4.0, y - 4.0, area.w + 8.0, solid + 4.0));
-                            p.text(a, ar, &ans_st);
-                            p.pop_clip();
-                        }
-                        const BANDS: usize = 6;
-                        let bh = REVEAL_EDGE / BANDS as f32;
-                        for i in 0..BANDS {
-                            let top = solid + i as f32 * bh;
-                            if top >= *ah {
-                                break;
-                            }
-                            let k = 1.0 - (i as f32 + 0.5) / BANDS as f32;
-                            p.alpha = a0 * k * k;
-                            p.push_clip(Rect::new(area.x - 4.0, y + top, area.w + 8.0, bh));
-                            p.text(a, ar, &ans_st);
-                            p.pop_clip();
-                        }
-                        p.alpha = a0;
+                        // wiped in from the top: solid down to the front, then bands that fade out and rise as they settle
+                        draw_reveal(&mut p, a, Rect::new(area.x, y, area.w, *ah), &ans_st, reveal_px);
                     } else {
                         p.text(a, Rect::new(area.x, y, area.w, *ah), &ans_st);
                     }
@@ -7294,8 +8119,29 @@ impl Launcher {
                         // copy and ask again, under the newest answer
                         let cp = Rect::centered(area.x + 12.0, y + 17.0, 22.0, 22.0);
                         let ag = Rect::centered(area.x + 46.0, y + 17.0, 22.0, 22.0);
-                        p.icon(Icon::Copy, cp, Color::white(0.55));
-                        p.icon(Icon::Refresh, ag, Color::white(0.55));
+                        // copied: the icon turns into a tick that pops in, and back after a moment
+                        let ca = btn_age("copy");
+                        let tick = (ca / 0.18).clamp(0.0, 1.0) * (1.0 - ((ca - 1.1) / 0.3).clamp(0.0, 1.0));
+                        let cs = btn_press(ca);
+                        p.icon(Icon::Copy, grow(cp, cs), Color::white(0.55 * (1.0 - tick)));
+                        if tick > 0.01 {
+                            p.icon(
+                                Icon::Check,
+                                grow(cp, (0.6 + 0.4 * pop(tick)) * cs),
+                                Color::rgba(0.42, 0.86, 0.52, tick),
+                            );
+                        }
+                        // asked again: the arrows go once round
+                        let aa = btn_age("again");
+                        let turn = if aa < 0.7 {
+                            let u = aa / 0.7;
+                            360.0 * u * u * (3.0 - 2.0 * u)
+                        } else {
+                            0.0
+                        };
+                        let prev = p.push_rotate(turn, ag.cx(), ag.cy());
+                        p.icon(Icon::Refresh, grow(ag, btn_press(aa)), Color::white(0.55));
+                        p.pop_local(prev);
                         hot.copy = cp.expand(6.0);
                         hot.again = ag.expand(6.0);
                         y += 34.0;
@@ -7312,7 +8158,17 @@ impl Launcher {
                 if !mini_on {
                     hot.plus = plus.expand(4.0);
                     disc(&mut p, g_img, g_whole, plus.cx(), plus.cy(), 14.0 * bk);
-                    p.icon(Icon::Plus, grow(plus.inset(8.0), bk), Color::white(0.80));
+                    // attach: the plus turns a quarter round as the files are picked
+                    let pa = btn_age("plus");
+                    let turn = if pa < 0.45 {
+                        let u = pa / 0.45;
+                        90.0 * u * u * (3.0 - 2.0 * u)
+                    } else {
+                        0.0
+                    };
+                    let prev = p.push_rotate(turn, plus.cx(), plus.cy());
+                    p.icon(Icon::Plus, grow(plus.inset(8.0), bk * btn_press(pa)), Color::white(0.80));
+                    p.pop_local(prev);
                 }
                 if attach_n > 0 && !mini_on {
                     // how many files go with the question
@@ -7325,7 +8181,8 @@ impl Launcher {
                 }
                 let ist = TextStyle::new(15.0, Color::white(0.96));
                 let lp = if mini_on { 22.0 } else { 52.0 };
-                let ir = Rect::new(inp.x + lp, inp.y, inp.w - lp - 54.0, inp.h);
+                let sroom = if self.cfg.gemini.see_screen && !mini_on { 38.0 } else { 0.0 };
+                let ir = Rect::new(inp.x + lp, inp.y, inp.w - lp - 54.0 - sroom, inp.h);
                 if self.query.is_empty() {
                     let ph = if listening {
                         if busy {
@@ -7349,6 +8206,14 @@ impl Launcher {
                     caret(&mut p, ir.x + qw.min(ir.w) + 1.5, inp.cy(), 20.0, pulse);
                 }
                 hot.mic = mic(&mut p, inp.right() - 32.0, inp.cy(), mic_k, pulse);
+                // the screen button (Settings → Gemini → "Let Siri see your screen"): pressed, the picture of the screen
+                // goes with the next question for sure (otherwise Siri looks only when the question is about the screen)
+                SCREEN_BTN.with(|b| b.set(ZERO));
+                if self.cfg.gemini.see_screen && !mini_on {
+                    let (bx, by) = (inp.right() - 68.0, inp.cy());
+                    screen_btn_draw(&mut p, bx, by, SCREEN_ONCE.load(std::sync::atomic::Ordering::Relaxed));
+                    SCREEN_BTN.with(|b| b.set(Rect::centered(bx, by, 32.0, 32.0)));
+                }
                 p.pop_local(settle);
                 p.pop_clip();
             }

@@ -105,6 +105,7 @@ enum Focus {
     Key,
     Model,
     GKey,
+    TKey,
     GModel,
     ComboTarget,
     ComboFind,
@@ -129,6 +130,7 @@ pub struct Settings {
     key: TextField,
     model: TextField,
     gkey: TextField,
+    tkey: TextField,
     gmodel: TextField,
     /// The keys recorded for a new combo ("Win+B"), or nothing yet.
     combo_keys: String,
@@ -154,6 +156,7 @@ pub struct Settings {
     scroll: f32,
     has_key: bool,
     has_gkey: bool,
+    has_tkey: bool,
     status: Option<(String, Instant, bool)>,
     hwnd: SendHwnd,
 }
@@ -169,6 +172,7 @@ impl Settings {
             key: TextField::new(200).masked(),
             model: TextField::new(80),
             gkey: TextField::new(200).masked(),
+            tkey: TextField::new(200).masked(),
             gmodel: TextField::new(80),
             combo_keys: String::new(),
             combo_target: TextField::new(260),
@@ -188,6 +192,7 @@ impl Settings {
             scroll: 0.0,
             has_key: false,
             has_gkey: false,
+            has_tkey: false,
             status: None,
             hwnd: SendHwnd(0),
         }
@@ -220,6 +225,19 @@ impl Settings {
             self.gkey.clear();
             self.has_gkey = true;
             self.say("Groq key saved", true);
+        } else {
+            self.say("Couldn't save the key", false);
+        }
+    }
+
+    fn save_tkey(&mut self) {
+        let key: String = self.tkey.text().chars().filter(|c| !c.is_whitespace()).collect();
+        if key.len() < 20 || !key.starts_with("tvly-") {
+            self.say("That doesn't look like a Tavily API key (tvly-\u{2026})", false);
+        } else if dotenv::set_saved("TAVILY_API_KEY", &key) {
+            self.tkey.clear();
+            self.has_tkey = true;
+            self.say("Tavily key saved", true);
         } else {
             self.say("Couldn't save the key", false);
         }
@@ -316,10 +334,10 @@ fn tab_rows(tab: usize) -> f32 {
         2 => 5.6,
         3 => 5.5,
         4 => 4.0,
-        5 => 8.0,
+        5 => 13.0,
         6 => 5.6,
         7 => 5.9,
-        8 => 42.0,
+        8 => 43.0,
         9 => 33.0,
         10 => 14.0,
         11 => 22.0,
@@ -391,6 +409,7 @@ impl Module for Settings {
         self.cfg = cx.cfg.clone();
         self.has_key = dotenv::get_saved_first(gemini::KEY_VAR).is_some();
         self.has_gkey = dotenv::get_saved_first(crate::sys::stt::KEY_VAR).is_some();
+        self.has_tkey = dotenv::get_saved_first("TAVILY_API_KEY").is_some();
         self.sync_fields();
     }
 
@@ -446,6 +465,7 @@ impl Module for Settings {
             Focus::Key => self.key.key(key, self.hwnd),
             Focus::Model => self.model.key(key, self.hwnd),
             Focus::GKey => self.gkey.key(key, self.hwnd),
+            Focus::TKey => self.tkey.key(key, self.hwnd),
             Focus::GModel => self.gmodel.key(key, self.hwnd),
             Focus::ComboFind => self.combo_find.key(key, self.hwnd),
             Focus::ComboTarget => self.combo_target.key(key, self.hwnd),
@@ -481,6 +501,7 @@ impl Module for Settings {
                     }
                 }
                 Focus::GKey => self.save_gkey(),
+                Focus::TKey => self.save_tkey(),
                 Focus::GModel => {
                     let v = self.gmodel.text().trim().to_string();
                     if !v.is_empty() {
@@ -1560,6 +1581,7 @@ impl Settings {
             "launcher",
             "lit_fade",
         );
+        toggle_row(ui, row_rect(body, 42), "Dock: clear icons (glass)", d.clear_icons, "dock", "clear_icons");
     }
 
     fn glass(&mut self, ui: &mut Ui, body: Rect) {
@@ -2161,6 +2183,73 @@ impl Settings {
         ui.p.text(
             "Keys stay on this PC, never in config.toml. If one service is busy, the other answers.",
             Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            &TextStyle::new(11.5, palette::TEXT_FAINT),
+        );
+
+        let blue = Color::hex(0x4F7CFF);
+        let row = row_rect(body, 8);
+        label(ui, row, "Web search key");
+        let save = Rect::new(row.right() - 80.0, row.y + 2.0, 74.0, row.h - 4.0);
+        let field = Rect::new(save.x - 8.0 - 250.0, row.y + 2.0, 250.0, row.h - 4.0);
+        let hint = if self.has_tkey {
+            "Saved. Paste a new key to replace it"
+        } else {
+            "Paste your Tavily key (tvly-\u{2026})"
+        };
+        if self.tkey.draw(ui, field, hint, blue, self.focus == Focus::TKey) {
+            self.focus = Focus::TKey;
+            ui.fx.keyboard_focus = Some(true);
+        }
+        let can = !self.tkey.is_empty();
+        let style =
+            if can { ButtonStyle::inverted() } else { ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_FAINT) };
+        if ui.pill_button(save, "Save", None, style) && can {
+            self.save_tkey();
+            self.focus = Focus::None;
+            ui.fx.keyboard_focus = Some(false);
+        }
+
+        let row = row_rect(body, 9);
+        let style = ButtonStyle::filled(Color::white(0.08)).fg(palette::TEXT_DIM);
+        if ui.pill_button(
+            Rect::new(row.x, row.y + 2.0, 200.0, row.h - 4.0),
+            "Get a free Tavily key",
+            Some(Icon::Link),
+            style,
+        ) {
+            shell_open("https://app.tavily.com");
+        }
+        if self.has_tkey
+            && ui.pill_button(
+                Rect::new(row.x + 208.0, row.y + 2.0, 180.0, row.h - 4.0),
+                "Remove Tavily key",
+                Some(Icon::Trash),
+                style,
+            )
+        {
+            dotenv::set_saved("TAVILY_API_KEY", "");
+            self.has_tkey = dotenv::get_saved_first("TAVILY_API_KEY").is_some();
+            self.say("Saved Tavily key removed", true);
+        }
+
+        let row = row_rect(body, 10);
+        ui.p.text(
+            "Siri searches the web with Tavily. When its free credits run out, gpt-oss-120b searches with Groq instead.",
+            Rect::new(row.x + 2.0, row.y, row.w, row.h),
+            &TextStyle::new(11.5, palette::TEXT_FAINT),
+        );
+
+        toggle_row(
+            ui,
+            row_rect(body, 11),
+            "Let Siri see your screen",
+            self.cfg.gemini.see_screen,
+            "gemini",
+            "see_screen",
+        );
+        let row = row_rect(body, 12);
+        ui.p.text(
+            "Siri looks at your screen only when a question is about it, or when you press the screen button in the bar.",Rect::new(row.x + 2.0, row.y, row.w, row.h),
             &TextStyle::new(11.5, palette::TEXT_FAINT),
         );
     }

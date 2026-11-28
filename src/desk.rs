@@ -444,13 +444,24 @@ impl Wd {
         {
             let Self { res, spec, scale, blur, rim, .. } = &mut *self;
             let mut p = Painter::new(dc, gfx, res, *scale, 0.0, 0.0);
+            // Apple's smooth corners (the corners ease in instead of being plain quarter circles)
+            p.smooth = true;
             p.clear();
             let r = Rect::new(0.0, 0.0, dw, dh);
             match blur.as_ref() {
                 // the wallpaper, blurred, under a light dark tint (the words stay readable on any picture)
+                // (macOS 27's widgets: a clearer glass, only lightly darkened, with a bright frost toward the top)
                 Some(b) => {
                     p.fill_rim_rounded(b, r.inset(1.0), CORNER, 1.0);
-                    p.fill_rounded(r.inset(1.0), CORNER, Color::rgba(0.05, 0.06, 0.09, 0.34));
+                    p.fill_rounded(r.inset(1.0), CORNER, Color::rgba(0.05, 0.06, 0.09, 0.20));
+                    if let Some(g) = p.path(|pb| pb.smooth_rounded_rect(r.inset(1.0), CORNER)) {
+                        p.fill_geometry_vgrad(
+                            &g,
+                            r.y,
+                            r.bottom(),
+                            &[(0.0, Color::white(0.14)), (0.5, Color::white(0.07)), (1.0, Color::white(0.04))],
+                        );
+                    }
                 }
                 None => p.fill_rounded(r.inset(1.0), CORNER, Color::rgba(0.06, 0.07, 0.10, 0.88)),
             }

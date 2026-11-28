@@ -437,6 +437,40 @@ fn lens(
     p.stroke_rounded(k.inset(-0.4), rad + 0.4, 0.8, Color::black(0.10 * e));
 }
 
+thread_local! {
+    /// The value each slider was last set to, and when (see `held_value`).
+    static HELD: std::cell::RefCell<std::collections::HashMap<u64, (f32, std::time::Instant)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A slider was set to `v` (dragged or clicked): it keeps showing that value until the real one catches up.
+pub fn hold_value(key: u64, v: f32) {
+    HELD.with(|h| {
+        h.borrow_mut().insert(key, (v, std::time::Instant::now()));
+    });
+}
+
+/// What a slider shows when it is not held: the value it was last set to, for up to a second and a half while the
+/// real value (the system's or the settings') still says something else, then the real value. So a slider that is let
+/// go stays exactly there instead of jumping back first.
+pub fn held_value(key: u64, real: f32) -> f32 {
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        let cur = h.get(&key).copied();
+        match cur {
+            Some((v, at)) if at.elapsed().as_secs_f32() < 1.5 && (v - real).abs() > 0.004 => v,
+            Some(_) => {
+                h.remove(&key);
+                real
+            }
+            None => real,
+        }
+    })
+}
+
+/// The grey of the sliders' line (the volume mixer, the Control Center, the big player).
+pub const GLASS_GREY: Color = Color::rgba(0.84, 0.84, 0.86, 0.95);
+
 /// The blue of the switches and sliders when on / filled.
 pub const GLASS_BLUE: Color = Color::rgba(0.0, 0.43, 1.0, 1.0);
 /// Roughly what the notch's and the settings' dark panels look like behind a switch or a slider.
@@ -482,11 +516,16 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
     let at = |mx: f32| ((mx - track.x) / track.w).clamp(0.0, 1.0);
     let mut shown = frac.clamp(0.0, 1.0);
     let held = ui.pressed(r);
+    let hk = rect_key(r, "slider-hold");
     if held {
         if let Some((mx, _)) = ui.input.mouse {
             shown = at(mx);
         }
+        hold_value(hk, shown);
         ui.animate();
+    } else {
+        // (let go, it stays there until the settings have the new value)
+        shown = held_value(hk, shown);
     }
     if ui.hovered(r) {
         ui.hot = true;
@@ -494,7 +533,11 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
     let lift = ui.spring(rect_key(r, "slider-lift"), if held { 1.0 } else { 0.0 }, 0.22, 1.0);
     glass_slider(ui.p, track, shown, lift, GLASS_BLUE, Color::white(0.15), (26.0, 18.0), PANEL_BEHIND);
     if ui.clicked(r) {
-        ui.input.click.map(|(_, (ux, _))| at(ux))
+        let v = ui.input.click.map(|(_, (ux, _))| at(ux));
+        if let Some(v) = v {
+            hold_value(hk, v);
+        }
+        v
     } else {
         None
     }

@@ -784,6 +784,8 @@ pub struct DockCfg {
     /// The dock's edge bends the screen behind it like thick glass (the look is Settings -> Glass). It copies the
     /// screen once, so the dock is hidden from screenshots while this is on.
     pub refract: bool,
+    /// The icons as clear glass (macOS 26's clear look).
+    pub clear_icons: bool,
 }
 
 impl Default for DockCfg {
@@ -806,6 +808,7 @@ impl Default for DockCfg {
             glass: true,
             blur: 0.25,
             refract: true,
+            clear_icons: false,
         }
     }
 }
@@ -962,6 +965,8 @@ pub struct GeminiCfg {
     pub groq_endpoint: String,
     pub max_tokens: u32,
     pub system_prompt: String,
+    /// "Let Siri see your screen": a small picture of the screen goes with each question (off until switched on).
+    pub see_screen: bool,
 }
 
 impl Default for GeminiCfg {
@@ -976,6 +981,7 @@ impl Default for GeminiCfg {
             system_prompt: "You are a helpful assistant living in a small desktop notch. \
                 Keep answers short and clear. Plain text, no markdown headings."
                 .into(),
+            see_screen: false,
         }
     }
 }

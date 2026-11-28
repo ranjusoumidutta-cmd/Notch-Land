@@ -60,6 +60,13 @@ const BAND_SHARE: f32 = 0.5;
 const STRETCH_SHARE: f32 = 0.5;
 /// How much farther blue reaches than red (green halfway), for the faint rainbow at the rim.
 const SPLIT: f32 = 0.06;
+/// How much stronger the rim bends than the settings' strength alone gives (the picture behind the glass is pulled
+/// harder toward the edge).
+const WARP_GAIN: f32 = 1.6;
+/// How far the rim also turns the picture, as a share of the bend: along the top and the bottom the right half
+/// turns to the right and the left half to the left, and down the sides the lower half turns down and the upper half
+/// up; on every edge the turn thins out to nothing at its middle.
+const WARP_SHEAR: f32 = 0.55;
 /// How long the capture keeps running after the last bent glass went away (seconds).
 const IDLE_S: f32 = 1.0;
 /// How often the app checks whether the capture is still wanted (ms; a light check, not a frame).
@@ -219,10 +226,31 @@ pub fn register(root: usize, hwnd: HWND) {
 
 /// Piece `idx` of the window of `root` is bent with this shape ([x, y, w, h, corner radius, strength]; px in the
 /// window), or no longer bent (`None`).
+/// A piece of glass changed (moved, grew, shrank, came or went) since the live picture was last made.
+static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called once the pieces have been placed for a frame: when one of them changed, the live picture is made again from the
+/// last picture of the screen (no new one comes while the screen stands still), so no piece keeps showing the picture of
+/// where it was a moment ago.
+pub fn flush() {
+    if !DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || !running() {
+        return;
+    }
+    let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(s) = g.as_mut() else { return };
+    let Shared { gpu, pieces } = s;
+    let Some(gpu) = gpu.as_ref() else { return };
+    let _ = draw(gpu, pieces, None);
+}
+
 pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8) {
+    DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(hwnd) = ROOTS.with(|r| r.borrow().get(&root).copied()) else {
         return;
     };
+    if shape.is_some() {
+        hide_from_capture(HWND(hwnd as *mut _));
+    }
     with(|s| match shape {
         Some(sh) => {
             let p = s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None });
@@ -234,6 +262,21 @@ pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8) {
             s.pieces.remove(&(root, idx));
         }
     });
+}
+
+/// A window that is made (or shows glass) while the capture runs is left out of the live picture at once, not at the
+/// next check a quarter of a second later (long enough for the glass to see its own window).
+pub fn hide_from_capture(hwnd: HWND) {
+    if !running() {
+        return;
+    }
+    unsafe {
+        let mut aff = 0u32;
+        if GetWindowDisplayAffinity(hwnd, &mut aff).is_ok() && aff == WDA_NONE.0 {
+            HIDDEN.with(|s| s.borrow_mut().insert(hwnd.0 as isize));
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
 }
 
 /// The capture is running.
@@ -522,7 +565,7 @@ fn on_frame() {
     let Shared { gpu, pieces } = s;
     let Some(gpu) = gpu.as_ref() else { return };
     let Ok(frame) = gpu.pool.TryGetNextFrame() else { return };
-    let _ = draw(gpu, pieces, &frame);
+    let _ = draw(gpu, pieces, Some(&frame));
     let _ = frame.Close();
 }
 
@@ -538,6 +581,9 @@ fn win_pos(hwnd: isize) -> Option<(i32, i32)> {
         Some((wr.left, wr.top))
     }
 }
+
+/// How much a button's lens blurs (hundredths, like the launcher's own blur): only a breath of it.
+const BTN_BLUR: i32 = 6;
 
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
 /// new ones each time it grows by a whole small pixel.
@@ -555,27 +601,39 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
         fade + match style {
             2 | 3 => i32::from(style),
             4 => 4 + out,
+            // a button's lens: its own blur, bent inside the edge
+            6 => 6,
             _ => out,
         },
         // how much the launcher's own blur blurs (in hundredths)
         // (and, above that, the glass's rim width and bend depth: a change makes the maps again)
-        (if style == 4 { (launcher_blur() * 100.0).round() as i32 } else { 0 })
-            + 10_000 * (glass_band().round() as i32)
+        (if style == 4 {
+            (launcher_blur() * 100.0).round() as i32
+        } else if style == 6 {
+            BTN_BLUR
+        } else {
+            0
+        }) + 10_000 * (glass_band().round() as i32)
             + 10_000_000 * ((glass_pull() * 10.0).round() as i32),
     ]
 }
 
-fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: &Direct3D11CaptureFrame) -> Result<()> {
+fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
     let dc = &gpu.dc;
     unsafe {
-        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-        let shot: IDXGISurface = access.GetInterface()?;
-        let id = shot.as_raw() as usize;
         let mut kept = gpu.shot.borrow_mut();
-        if kept.as_ref().map_or(true, |k| k.0 != id) {
-            let b =
-                dc.CreateBitmapFromDxgiSurface(&shot, Some(&props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)))?;
-            *kept = Some((id, b));
+        // (no frame: the last picture of the screen is used again, for glass that changed while the screen stood still)
+        if let Some(frame) = frame {
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let shot: IDXGISurface = access.GetInterface()?;
+            let id = shot.as_raw() as usize;
+            if kept.as_ref().map_or(true, |k| k.0 != id) {
+                let b = dc.CreateBitmapFromDxgiSurface(
+                    &shot,
+                    Some(&props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)),
+                )?;
+                *kept = Some((id, b));
+            }
         }
         let Some((_, src)) = kept.as_ref() else { return Ok(()) };
         let full = src.GetPixelSize();
@@ -715,7 +773,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // the Siri orb: a glass ball; the whole disc shows what is behind it upside down
     let orb = k4 == 3;
     // (a piece that fades down is not the same top and bottom)
-    let mirror = !twist && !orb && fade == 0;
+    let mirror = false;
     let (w, h) = (key[0].max(1) as f32, key[1].max(1) as f32);
     let rad = (key[2].max(0) as f32).min(w.min(h) * 0.5);
     let amt = key[3].max(0) as f32 / 50.0;
@@ -736,7 +794,11 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     } else {
         (band * (1.0 - 1.0 / q)).max(0.5)
     };
-    let margin = (reach * (1.0 + 2.0 * SPLIT) + 2.0).ceil();
+    let shear_on = !orb && !twist;
+    let gain = if shear_on { WARP_GAIN } else { 1.0 };
+    // the range the displacements are stored in (a stronger bend and its turn reach farther than `reach`)
+    let rng = if shear_on { reach * gain * 1.35 } else { reach };
+    let margin = (rng * (1.0 + 2.0 * SPLIT) + 2.0).ceil();
     // a strong blur needs picture round the piece too, or its edges would fade
     let margin =
         if cover { margin.max((2.0 * (0.3 + 12.0 * (key[5] % 10_000) as f32 / 100.0) + 2.0).ceil()) } else { margin };
@@ -747,7 +809,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     let mut mask = vec![0u8; n];
     let mut grad = vec![255u8; n];
     let (hx, hy) = (w * 0.5, h * 0.5);
-    let enc = |v: f32| -> f32 { (0.5 + v / (2.0 * reach)).clamp(0.0, 1.0) };
+    let enc = |v: f32| -> f32 { (0.5 + v / (2.0 * rng)).clamp(0.0, 1.0) };
     // the shape is the same in all four quarters: one quarter is worked out and mirrored into the others (the
     // map is exactly the piece plus the same margin all round, so the mirrored pixels line up)
     let (rows, cols) = if mirror { (ch.div_ceil(2), cw.div_ceil(2)) } else { (ch, cw) };
@@ -768,6 +830,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 (0.0, 1.0)
             };
             let (nx, ny) = (nx * px.signum(), ny * py.signum());
+            // (which side this pixel is on: top / bottom, or left / right, and in between at the corners)
+            let (rnx, rny) = (nx, ny);
             // LENS_CURVE: inside the glass the bend follows the glass's curve like a lens: it points away from the middle
             // along an ellipse the shape of the piece, so the sides curve too (words and lines bow as they near the ends),
             // not only straight out from the nearest edge
@@ -824,7 +888,29 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 let (ax, ay) = (nx.abs(), ny.abs());
                 (pull * (nx * ax + ny * ay), pull * (ny * ax - nx * ay))
             } else {
-                (way * nx * pull, way * ny * pull)
+                {
+                    // stronger, and turned as well: the picture behind the rim moves away from the middle of each
+                    // edge (right on the right half of the top and the bottom, left on the left half, down on the lower
+                    // half of each side, up on the upper half), the turn fading to nothing at the middle of the edge
+                    // (so it joins smoothly)
+                    let pull = pull * gain;
+                    let shear = pull * WARP_SHEAR;
+                    let mid = {
+                        let t = (py.abs() / hy.max(1.0)).clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    };
+                    {
+                        // (across the top and the bottom: the right half turns right, the left half turns left)
+                        let midx = {
+                            let t = (px.abs() / hx.max(1.0)).clamp(0.0, 1.0);
+                            t * t * (3.0 - 2.0 * t)
+                        };
+                        (
+                            way * nx * pull - shear * rny.abs() * px.signum() * midx,
+                            way * ny * pull - shear * rnx.abs() * py.signum() * mid,
+                        )
+                    }
+                }
             };
             let copies = if mirror { 2 } else { 1 };
             for &(jj, fy) in [(j, 1.0), (ch - 1 - j, -1.0)].iter().take(copies) {
@@ -875,7 +961,7 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             disp: disp_b.cast()?,
             mask: mask_b.cast()?,
             grad: grad_b.cast()?,
-            scale: 2.0 * reach,
+            scale: 2.0 * rng,
         })
     }
 }
@@ -953,6 +1039,13 @@ fn exclude_own(on: bool) {
         });
         if changed {
             let _ = SetWindowDisplayAffinity(h, if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        } else if on {
+            // already on the list, but if something put it back into captures (the launcher did, closing), it is
+            // left out again
+            let mut aff = 0u32;
+            if GetWindowDisplayAffinity(h, &mut aff).is_ok() && aff == WDA_NONE.0 {
+                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+            }
         }
         BOOL(1)
     }

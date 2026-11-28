@@ -1064,6 +1064,10 @@ impl Launcher {
                 let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
             }
             self.blur_img = if self.cfg.glass && !self.live { capture_blur(x, y, w, h, self.cfg.blur) } else { None };
+            // "Let Siri see your screen": what you were working on, copied before the launcher shows
+            if self.cfg.gemini.see_screen {
+                mac27::screen_snap(x + w / 2, y + h / 2);
+            }
             self.anim = 0.0;
             self.lh = 0.0;
             self.focus_t = 0.0;
@@ -1138,7 +1142,9 @@ impl Launcher {
             self.live = false;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), T_LIVE);
-                let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                if !crate::glasscap::running() {
+                    let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
+                }
             }
         }
         self.sw = 1.0;

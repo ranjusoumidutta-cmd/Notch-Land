@@ -634,6 +634,18 @@ impl<'a> Painter<'a> {
         prev
     }
 
+    /// Turn everything drawn next by `deg` degrees (clockwise) about (`cx`, `cy`). Returns the previous transform for
+    /// `pop_local`; it stacks on top of any transform set with `set_local`.
+    pub fn push_rotate(&mut self, deg: f32, cx: f32, cy: f32) -> Matrix3x2 {
+        let prev = self.local;
+        let (s, c) = deg.to_radians().sin_cos();
+        let m = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - c * cx + s * cy, M32: cy - s * cx - c * cy };
+        self.local = m * prev;
+        let t = self.local * self.base;
+        unsafe { self.dc.SetTransform(&t) }
+        prev
+    }
+
     pub fn pop_local(&mut self, prev: Matrix3x2) {
         self.local = prev;
         let t = prev * self.base;
@@ -1157,6 +1169,11 @@ impl<'a> Painter<'a> {
         icons::draw(self, icon, r, c);
     }
 
+    /// An icon in exactly the colour given, even in the monochrome look.
+    pub fn icon_keep(&mut self, icon: Icon, r: Rect, c: Color) {
+        icons::draw_keep(self, icon, r, c);
+    }
+
     // -- notch shadow -------------------------------------------------------
 
     /// A soft shadow that follows the notch's own outline: a stack of many thin rings, each the notch
@@ -1571,8 +1588,14 @@ impl<'a> Painter<'a> {
             brush.SetTransform(&m);
             brush.SetOpacity(a);
             let rad = radius.min(card.w * 0.5).min(card.h * 0.5);
-            let rr = D2D1_ROUNDED_RECT { rect: rf(card), radiusX: rad, radiusY: rad };
-            self.dc.FillRoundedRectangle(&rr, &brush);
+            // (with Apple's smooth corners when the painter draws them, so the blur fits the glass exactly)
+            match if self.smooth { self.path(|b| b.smooth_rounded_rect(card, rad)) } else { None } {
+                Some(g) => self.dc.FillGeometry(&g, &brush, None),
+                None => {
+                    let rr = D2D1_ROUNDED_RECT { rect: rf(card), radiusX: rad, radiusY: rad };
+                    self.dc.FillRoundedRectangle(&rr, &brush);
+                }
+            }
         }
     }
 }
@@ -2102,18 +2125,29 @@ impl<'a> Painter<'a> {
         if s.is_empty() || style.color.a * self.alpha <= 0.001 {
             return;
         }
-        if sigma * self.scale < 0.6 || !self.blur_text(s, r, style, sigma) {
+        if sigma * self.scale < 0.6 || !self.blur_text(s, r, style, sigma, r) {
             self.text(s, r, style);
         }
     }
 
-    fn blur_text(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32) -> bool {
+    /// Text blurred by `sigma`, worked out only inside `area` (the rest of it is not drawn): cheap enough to blur
+    /// one strip of a long text at a time.
+    pub fn text_blurred_in(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32, area: Rect) {
+        if s.is_empty() || style.color.a * self.alpha <= 0.001 || area.w <= 0.5 || area.h <= 0.5 {
+            return;
+        }
+        if sigma * self.scale < 0.6 || !self.blur_text(s, r, style, sigma, area) {
+            self.text(s, r, style);
+        }
+    }
+
+    fn blur_text(&mut self, s: &str, r: Rect, style: &TextStyle, sigma: f32, area: Rect) -> bool {
         let sp = sigma * self.scale;
         let k = ((sp / 2.5).log2().floor().max(0.0) as u32).min(4);
         let f = (1u32 << k) as f32;
         let sc2 = self.scale / f;
         let m = (sigma * 2.8).ceil();
-        let reg = Rect::new(r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m);
+        let reg = Rect::new(area.x - m, area.y - m, area.w + 2.0 * m, area.h + 2.0 * m);
         let w = ((reg.w * sc2).ceil() as u32 + 2).clamp(2, 2048);
         let h = ((reg.h * sc2).ceil() as u32 + 2).clamp(2, 2048);
         let dc2 = self.res.dc.clone();
@@ -2700,7 +2734,7 @@ impl<'a> Painter<'a> {
         }
         let Some(dc1) = &self.dc1 else { return };
         let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
-        let key: RKey = (9, q(r.w), q(r.h), q(rad), q(width));
+        let key: RKey = (if self.smooth { 19 } else { 9 }, q(r.w), q(r.h), q(rad), q(width));
         let mut buf = [D2D1_GRADIENT_STOP::default(); 8];
         let n = stops.len().min(buf.len());
         for (slot, (pos, c)) in buf.iter_mut().zip(stops) {
@@ -2713,10 +2747,19 @@ impl<'a> Painter<'a> {
             let Some(g) = self.path(|b| {
                 let (w, ht, rd, h) = (uq(key.1), uq(key.2), uq(key.3), uq(key.4) * 0.5);
                 let local = Rect::new(0.0, 0.0, w, ht);
-                b.rounded_rect(local.expand(h), rd + h, true);
+                // (Apple's smooth corners when the painter draws them, so the light lies exactly on the glass's edge)
+                if key.0 == 19 {
+                    b.smooth_rounded_rect(local.expand(h), rd + h);
+                } else {
+                    b.rounded_rect(local.expand(h), rd + h, true);
+                }
                 let inner = local.inset(h);
                 if inner.w > 0.0 && inner.h > 0.0 {
-                    b.rounded_rect(inner, (rd - h).max(0.0), false);
+                    if key.0 == 19 {
+                        b.smooth_rounded_rect_ccw(inner, (rd - h).max(0.0));
+                    } else {
+                        b.rounded_rect(inner, (rd - h).max(0.0), false);
+                    }
                 }
             }) else {
                 return;
