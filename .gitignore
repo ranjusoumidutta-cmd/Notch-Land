@@ -7,3 +7,4 @@
 !.env.example
 *.key
 *.zip
+/DynamicNotch-Setup.exe

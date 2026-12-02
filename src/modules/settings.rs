@@ -406,7 +406,7 @@ fn tab_rows(tab: usize) -> f32 {
         6 => 5.6,
         7 => 5.9,
         8 => 16.5,
-        9 => 47.5,
+        9 => 48.5,
         10 => 14.0,
         11 => 22.0,
         12 => 12.0,
@@ -423,7 +423,7 @@ fn row_rect(body: Rect, i: usize) -> Rect {
 
 /// Where row `n` of the old Dock page goes: (tab, place on it). Tabs: 0 Dock, 1 Launcher, 2 Control Center, 3 Glass
 /// (after the Glass tab's own rows), 4 Tint.
-const DOCK_MAP: [(u8, u8); 60] = [
+const DOCK_MAP: [(u8, u8); 61] = [
     (0, 0),
     (0, 1),
     (0, 2),
@@ -484,6 +484,7 @@ const DOCK_MAP: [(u8, u8); 60] = [
     (2, 3),
     (3, 11),
     (3, 12),
+    (3, 13),
 ];
 
 /// Row `n` of the old Dock page, on `page`: at its place there, or far off the page when it is on another tab.
@@ -1913,6 +1914,14 @@ impl Settings {
             self.cfg.menubar.glass_lite,
             "menubar",
             "glass_lite",
+        );
+        toggle_row(
+            ui,
+            dock_row(body, 60, page),
+            "Liquid glass (off: plain blur everywhere except the desktop widgets)",
+            self.cfg.menubar.liquid_glass,
+            "menubar",
+            "liquid_glass",
         );
     }
     fn glass(&mut self, ui: &mut Ui, body: Rect) {

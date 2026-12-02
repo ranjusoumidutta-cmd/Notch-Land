@@ -2580,6 +2580,7 @@ impl MenuBar {
         CC_RIMS.store(self.cfg.cc_rims, Ordering::Relaxed);
         CLEAR_GLASS.store(self.cfg.clear_glass, Ordering::Relaxed);
         THICK_GLASS.store(self.cfg.thick_glass, Ordering::Relaxed);
+        crate::glasscap::set_glass_all(self.cfg.liquid_glass);
         crate::glasscap::set_thick_glass(self.cfg.thick_glass);
         crate::glasscap::set_lite(self.cfg.glass_lite);
         // (a panel or a pop-up open: its glass shows the desktop widgets)

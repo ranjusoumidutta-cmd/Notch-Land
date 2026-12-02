@@ -1286,6 +1286,22 @@ pub fn see_widgets(on: bool) {
     }
 }
 
+/// Settings -> "Liquid glass": off, only the desktop widgets keep their live glass.
+static GLASS_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns the live glass on or off for everything but the desktop widgets.
+pub fn set_glass_all(on: bool) {
+    if GLASS_ALL.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The window of `root` may have live glass (everything when "Liquid glass" is on, else only the desktop widgets).
+pub fn glass_allowed(root: usize) -> bool {
+    GLASS_ALL.load(std::sync::atomic::Ordering::Relaxed)
+        || ROOTS.with(|r| r.borrow().get(&root).copied()).is_some_and(is_widget)
+}
+
 /// Whether a window is one of the desktop widgets.
 fn is_widget(hwnd: isize) -> bool {
     let mut name = [0u16; 40];

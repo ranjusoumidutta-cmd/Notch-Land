@@ -753,6 +753,9 @@ pub struct MenubarCfg {
     pub clear_glass: bool,
     /// Thick glass, as in macOS 27: bigger glass bends deeper, with bright rims and a soft shadow (off: the thin look).
     pub thick_glass: bool,
+    /// Liquid glass on the bar, its panels, the launcher, the dock and the pop-ups (off: plain blur; the desktop widgets
+    /// keep theirs either way).
+    pub liquid_glass: bool,
     /// Lighter glass: what moves behind it is redrawn about 60 times a second, no colour fringe, a coarser frost.
     pub glass_lite: bool,
     /// Hot corners: what resting the pointer in each corner of the main screen does ("off", "mission", "desktop",
@@ -776,6 +779,7 @@ impl Default for MenubarCfg {
             mac_hud: true,
             clear_glass: true,
             thick_glass: true,
+            liquid_glass: true,
             glass_lite: true,
             corner_tl: "off".into(),
             corner_tr: "off".into(),

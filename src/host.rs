@@ -1141,7 +1141,8 @@ fn build_cap(c: &Compositor, base: &SpriteVisual) -> Result<CapLayer> {
 /// opacity, the strength or the style changed (or the capture has to start again).
 #[allow(clippy::too_many_arguments)]
 fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, rad: f32, op: f32, amt: f32, style: u8) {
-    let want = amt > 0.001 && op > 0.002 && r.w > 8.0 && r.h > 8.0;
+    // ("Liquid glass" off: only the desktop widgets keep their live glass; the rest is plain blur)
+    let want = amt > 0.001 && op > 0.002 && r.w > 8.0 && r.h > 8.0 && crate::glasscap::glass_allowed(key);
     if want && g.cap.is_none() && !BEND_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         match build_cap(c, &g.sprite) {
             Ok(l) => {
