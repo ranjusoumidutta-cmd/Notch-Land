@@ -614,6 +614,9 @@ impl Bluetooth {
             // page results are handled in `on_message`
             BtMsg::Found(_) | BtMsg::ScanFailed(_) | BtMsg::ActionDone { .. } | BtMsg::Radio(_) => {}
         }
+        if let Ok(mut b) = BATTERIES.lock() {
+            *b = self.devices.values().filter_map(|d| d.battery.map(|l| (d.name.clone(), d.kind as u8, l))).collect();
+        }
         cx.fx.redraw = true;
     }
 }
@@ -633,6 +636,10 @@ enum Ev {
 /// The paired devices by name and whether each is connected (for the Bluetooth menu of the top bar); None until the
 /// device watcher has read them.
 pub static DEVICES: std::sync::Mutex<Option<Vec<(String, bool)>>> = std::sync::Mutex::new(None);
+
+/// The connected devices that report a battery: name, kind (0 audio, 1 mouse, 2 keyboard, 3 gamepad, 4 phone,
+/// 5 other) and level (for the Batteries widget).
+pub static BATTERIES: std::sync::Mutex<Vec<(String, u8, u8)>> = std::sync::Mutex::new(Vec::new());
 
 struct Endpoint {
     name: String,

@@ -366,7 +366,23 @@ pub mod logic {
     }
 
     /// Understand a timer or a reminder. None when the words are something else.
+    /// "for20 min" as "for 20 min": a word run into the number after it is split.
+    fn split_runs(q: &str) -> String {
+        let mut out = String::with_capacity(q.len() + 4);
+        let mut prev: Option<char> = None;
+        for c in q.chars() {
+            if prev.is_some_and(|p| p.is_alphabetic()) && c.is_ascii_digit() {
+                out.push(' ');
+            }
+            out.push(c);
+            prev = Some(c);
+        }
+        out
+    }
+
     pub fn parse(q: &str, now: &Now) -> Option<Quick> {
+        let spaced = split_runs(q);
+        let q = spaced.as_str();
         let orig: Vec<&str> = q.split_whitespace().collect();
         let w: Vec<String> =
             orig.iter().map(|s| s.trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?')).to_lowercase()).collect();

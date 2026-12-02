@@ -117,6 +117,9 @@ pub struct Brief {
     pub imperial: bool,
     /// The coming days (the first is today).
     pub days: Vec<BriefDay>,
+    /// The coming hours (the first is now), and today's sunrise and sunset (hour, minute).
+    pub hours: Vec<BriefHour>,
+    pub sun: (Option<(u32, u32)>, Option<(u32, u32)>),
     cond: Cond,
     night: bool,
 }
@@ -131,7 +134,55 @@ pub struct BriefDay {
     cond: Cond,
 }
 
+/// One hour of the forecast, in short form.
+#[derive(Clone)]
+pub struct BriefHour {
+    pub hour: u32,
+    pub temp: f32,
+    cond: Cond,
+    night: bool,
+}
+
+impl BriefHour {
+    /// Which symbol: see `cond_code`; and whether it is night.
+    pub fn sym(&self) -> (u8, bool) {
+        (cond_code(self.cond), self.night)
+    }
+}
+
+impl BriefDay {
+    pub fn sym(&self) -> u8 {
+        cond_code(self.cond)
+    }
+}
+
+/// 0 clear, 1 partly cloudy, 2 cloudy, 3 fog, 4 drizzle, 5 rain, 6 snow, 7 storm.
+fn cond_code(c: Cond) -> u8 {
+    match c {
+        Cond::Clear => 0,
+        Cond::PartlyCloudy => 1,
+        Cond::Cloudy => 2,
+        Cond::Fog => 3,
+        Cond::Drizzle => 4,
+        Cond::Rain => 5,
+        Cond::Snow => 6,
+        Cond::Storm => 7,
+    }
+}
+
+/// Today's sunrise and sunset, from the last forecast that had them.
+static SUN: std::sync::Mutex<(Option<(u32, u32)>, Option<(u32, u32)>)> = std::sync::Mutex::new((None, None));
+
+fn hhmm(t: &str) -> Option<(u32, u32)> {
+    Some((t.get(11..13)?.parse().ok()?, t.get(14..16)?.parse().ok()?))
+}
+
 impl Brief {
+    /// Which symbol: see `cond_code`; and whether it is night.
+    pub fn sym(&self) -> (u8, bool) {
+        (cond_code(self.cond), self.night)
+    }
+
     pub fn draw_icon(&self, p: &mut Painter, r: Rect) {
         draw_condition(p, self.cond, r, self.night);
     }
@@ -246,6 +297,12 @@ impl Module for Weather {
                     label: d.cond.label(),
                     imperial: d.imperial,
                     days,
+                    hours: d
+                        .hours
+                        .iter()
+                        .map(|h| BriefHour { hour: h.hour, temp: h.temp, cond: h.cond, night: h.night })
+                        .collect(),
+                    sun: SUN.lock().map(|s| *s).unwrap_or((None, None)),
                     cond: d.cond,
                     night: d.night,
                 };
@@ -674,7 +731,7 @@ fn forecast_om(p: &Place, imperial: bool) -> Result<Forecast, String> {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
          &current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day\
-         &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max\
+         &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset\
          &hourly=temperature_2m,weather_code,is_day\
          &timezone=auto&forecast_days=5&{units}",
         p.lat, p.lon
@@ -691,6 +748,11 @@ fn forecast_om(p: &Place, imperial: bool) -> Result<Forecast, String> {
         arr("temperature_2m_min"),
         arr("precipitation_probability_max"),
     );
+    // today's sunrise and sunset ("2026-11-29T05:41"), for the Weather widget's hours
+    let edge = |k: &str| arr(k).first().and_then(Value::as_str).and_then(hhmm);
+    if let Ok(mut s) = SUN.lock() {
+        *s = (edge("sunrise"), edge("sunset"));
+    }
     let mut days = Vec::new();
     for (i, t) in times.iter().enumerate() {
         let date = t.as_str().unwrap_or("");

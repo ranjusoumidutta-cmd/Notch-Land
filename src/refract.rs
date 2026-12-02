@@ -160,9 +160,12 @@ impl From<&crate::config::GlassCfg> for Tune {
             fan: g.fan.clamp(0.0, 1.2),
             len: g.stretch_len.clamp(0.5, 1.6),
             readable: g.readable.clamp(0.0, 1.0),
-            lut: g.snell.then(|| {
-                snell_lut(g.snell_ior.clamp(1.05, 2.4), g.snell_thick.clamp(0.3, 4.0), g.snell_round.clamp(2.0, 6.0))
-            }),
+            // (Snell's law everywhere: the real glass bend, always)
+            lut: Some(snell_lut(
+                g.snell_ior.clamp(1.05, 2.4),
+                g.snell_thick.clamp(0.3, 4.0),
+                g.snell_round.clamp(2.0, 6.0),
+            )),
             lx: g.light_angle.to_radians().cos(),
             ly: g.light_angle.to_radians().sin(),
             ldir: g.light_dir.clamp(0.0, 1.0),
@@ -288,7 +291,7 @@ fn crop_for(sh: Shape, w: i32, h: i32) -> (i32, i32, i32, i32) {
 /// width); a ray coming straight down meets the surface at the angle of its slope, bends toward the normal
 /// as it enters glass (Snell's law, index `n`) and so lands `tan(angle - bent angle)` sideways for every
 /// unit of glass it crosses. Worked out once per setting, so drawing only reads the table.
-fn snell_lut(n: f32, thickness: f32, p: f32) -> [f32; 65] {
+pub(crate) fn snell_lut(n: f32, thickness: f32, p: f32) -> [f32; 65] {
     // `p` is how square the bevel is: 2 is a quarter circle, higher is flatter on top
     let edge = (std::f32::consts::FRAC_PI_2 - (1.0 / n).asin()).tan();
     let mut out = [0.0_f32; 65];
@@ -379,6 +382,9 @@ fn sample_rgb(s: &Shot, fx: f32, fy: f32) -> [f32; 3] {
 pub fn rim(shot: &Shot, sh: Shape, step: usize) -> Option<Rim> {
     let st = step.max(1);
     let sc = sh.scale.max(0.5);
+    // (blur first, then refract: the glass bends the blurred, richer picture, 10 px of blur)
+    let glassy_shot = glassy(shot, 10.0 * sc);
+    let shot: &Shot = &glassy_shot;
     let t = sh.tune;
     let width = t.width * sc; // how far in from the edge the rim reaches
     let pull = t.pull * sc; // how far out the strongest pixels look
@@ -1038,6 +1044,8 @@ pub fn bar_rim(x: i32, y: i32, bw: i32, bh: i32, radius: f32, scale: f32, t: Tun
     if sum == prev {
         return Some(BarRim { sum, rim: None });
     }
+    // (blur first, then refract: the glass bends the blurred, richer picture, 10 px of blur)
+    let shot = glassify(&shot, 10.0 * sc);
     let (x0, y0) = (-2_i32, -2_i32);
     let (w, h) = ((bw + 4) as usize, (bh + 4) as usize);
     let mut px = vec![0u32; w * h];
@@ -1226,6 +1234,70 @@ fn grab_small(x: i32, y: i32, w: i32, h: i32, lw: i32, lh: i32) -> Option<Vec<u8
         ReleaseDC(None, screen);
         out
     }
+}
+
+/// The picture behind the glass made ready the way Apple's Liquid Glass does it: blurred first (three box blurs, about a
+/// Gaussian of `sigma` pixels) and made richer in colour (saturation x1.3). The glass then bends this blurred picture.
+pub fn glassify(s: &Shot, sigma: f32) -> Shot {
+    let b = sigma.round().max(1.0) as usize;
+    let (w, h) = (s.w, s.h);
+    let mut a: Vec<u8> = Vec::with_capacity(w * h * 4);
+    for &p in &s.px {
+        a.extend_from_slice(&p.to_le_bytes());
+    }
+    if w >= 2 && h >= 2 && a.len() == w * h * 4 {
+        let mut t = vec![0u8; a.len()];
+        for _ in 0..3 {
+            for row in 0..h {
+                box_line(&a, &mut t, row * w * 4, w, 4, b);
+            }
+            for col in 0..w {
+                box_line(&t, &mut a, col * 4, h, w * 4, b);
+            }
+        }
+    }
+    let px: Vec<u32> = a
+        .chunks_exact(4)
+        .map(|c| {
+            let (bl, gr, rd) = (c[0] as f32, c[1] as f32, c[2] as f32);
+            let luma = 0.2126 * rd + 0.7152 * gr + 0.0722 * bl;
+            let lift = |v: f32| (luma + (v - luma) * 1.3).clamp(0.0, 255.0) as u32;
+            0xFF00_0000 | lift(rd) << 16 | lift(gr) << 8 | lift(bl)
+        })
+        .collect();
+    Shot { w, h, px, ox: s.ox, oy: s.oy, full: s.full, made_for: s.made_for }
+}
+
+thread_local! {
+    /// The last blurred picture for the notch's glass (it is bent many times while the notch moves over the same picture).
+    static GLASSY: std::cell::RefCell<Option<(u64, std::rc::Rc<Shot>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `glassify`, kept while the picture stays the same.
+fn glassy(s: &Shot, sigma: f32) -> std::rc::Rc<Shot> {
+    let mut key = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |v: u64| key = (key ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+    mix(s.px.as_ptr() as u64);
+    mix(s.w as u64);
+    mix(s.h as u64);
+    mix(s.ox as u64);
+    mix(s.oy as u64);
+    mix(sigma.to_bits() as u64);
+    let step = (s.px.len() / 97).max(1);
+    for &v in s.px.iter().step_by(step) {
+        mix(v as u64);
+    }
+    GLASSY.with(|g| {
+        let mut g = g.borrow_mut();
+        if let Some((k, r)) = g.as_ref() {
+            if *k == key {
+                return r.clone();
+            }
+        }
+        let r = std::rc::Rc::new(glassify(s, sigma));
+        *g = Some((key, r.clone()));
+        r
+    })
 }
 
 /// One box blur pass along a line of `n` pixels that lie `step` bytes apart (the colours only; the ends are

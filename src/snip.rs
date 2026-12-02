@@ -634,7 +634,7 @@ fn png_encode(w: u32, h: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     bytes
 }
 
-unsafe fn png_write(w: u32, h: u32, bgra: &[u8], out: &std::path::Path) -> windows::core::Result<()> {
+pub(crate) unsafe fn png_write(w: u32, h: u32, bgra: &[u8], out: &std::path::Path) -> windows::core::Result<()> {
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};

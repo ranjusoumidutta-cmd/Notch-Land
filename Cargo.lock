@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dynamic-notch"
-version = "3.0.467"
+version = "3.0.534"
 dependencies = [
  "serde",
  "serde_json",

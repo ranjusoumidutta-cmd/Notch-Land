@@ -175,6 +175,22 @@ fn radio_pos(wifi: bool, on_now: bool) -> f32 {
 const MENU_BEHIND: Color = Color::rgba(0.15, 0.15, 0.16, 0.92);
 const TILE_BEHIND: Color = Color::rgba(0.20, 0.20, 0.21, 0.92);
 
+/// The Control Center's white rims are on (the setting); set as the bar draws.
+static CC_RIMS: AtomicBool = AtomicBool::new(false);
+
+/// The left button is down in the bar (for the menus' interactive light).
+static PRESS_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// "Always show": the bar's strip at the top of the screen is reserved (as the taskbar's is at the bottom), and how tall it is
+/// (device pixels, 0 when nothing is reserved), so the notch can stay at the very top.
+static APPBAR_ON: AtomicBool = AtomicBool::new(false);
+static RESERVED_PX: AtomicI32 = AtomicI32::new(0);
+
+/// How much of the top of the screen the bar has reserved (device pixels).
+pub fn reserved_px() -> i32 {
+    RESERVED_PX.load(Ordering::Relaxed)
+}
+
 /// The Control Center slider being dragged (1 Sound, 2 Display, 0 none), set as the panel is drawn.
 static CC_DRAG: AtomicI8 = AtomicI8::new(0);
 /// How far each Control Center slider's knob is lifted into glass ([0] Sound, [1] Display), and when it was eased.
@@ -201,6 +217,33 @@ fn cc_lift(h: Hit) -> f32 {
     *v
 }
 
+/// How much each Control Center slider's knob shows ([0] Sound, [1] Display, [2] the song's time), and when it was eased.
+static CC_SHOW: Mutex<[(f32, Option<Instant>); 3]> = Mutex::new([(0.0, None), (0.0, None), (0.0, None)]);
+
+/// A Control Center slider's knob shows while the pointer is over it (`on`) or it is dragged, and fades away after.
+fn cc_show(h: Hit, on: bool) -> f32 {
+    let i = match h {
+        Hit::Sound => 0,
+        Hit::Seek => 2,
+        _ => 1,
+    };
+    let Ok(mut g) = CC_SHOW.lock() else { return 1.0 };
+    let (v, at) = &mut g[i];
+    let now = Instant::now();
+    let dt = at.map_or(0.0, |a| now.saturating_duration_since(a).as_secs_f32()).min(0.05);
+    *at = Some(now);
+    let to = if on { 1.0 } else { 0.0 };
+    *v += (to - *v) * (1.0 - (-dt / 0.06).exp());
+    if (to - *v).abs() < 0.01 {
+        *v = to;
+    }
+    *v
+}
+
+fn cc_show_moving() -> bool {
+    CC_SHOW.lock().map(|g| g.iter().any(|(v, _)| *v > 0.0 && *v < 1.0)).unwrap_or(false)
+}
+
 /// A Control Center slider's knob is still rising or settling.
 fn cc_lift_moving() -> bool {
     CC_LIFT.lock().map(|g| g.iter().any(|(v, _)| *v > 0.0 && *v < 1.0)).unwrap_or(false)
@@ -218,6 +261,21 @@ static CC_BULGE: Mutex<Vec<(Rect, f32)>> = Mutex::new(Vec::new());
 static CC_BULGE_LAST: Mutex<Vec<(Rect, f32)>> = Mutex::new(Vec::new());
 /// How far the open panel has come in (0 - 1), for the Focus rows dropping in one after another.
 static FOCUS_T: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Where the last press in the bar's window was (dips) and when: a panel it opens grows out of that spot.
+static PRESS_AT: Mutex<Option<(f32, f32, std::time::Instant)>> = Mutex::new(None);
+/// Where the panel on show grows out of and shrinks back into (iOS 27's liquid morph), when a press opened it.
+static MORPH_O: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+/// The panel's transform while it morphs: grown `zs` about (zx, zy), pulled `w` taller and narrower (a drop drawn out
+/// of the button), moved down by `dy`. With `w` = 0 this is just the zoom.
+fn morph_local(p: &mut Painter, zs: f32, zx: f32, zy: f32, dy: f32, w: f32) {
+    p.set_local(zs, zx, zy, 0.0, dy);
+    if w > 0.001 {
+        let _ = p.push_scale(1.0 - w, zx, zy);
+        let _ = p.push_scale_y((1.0 + w) / (1.0 - w), zy);
+    }
+}
 
 fn pan_raw() -> f32 {
     f32::from_bits(PAN_RAW.load(Ordering::Relaxed))
@@ -239,6 +297,8 @@ fn jelly_t(t: f32) -> f32 {
 /// How big a Control Center tile is drawn: it swells to `goal` while held and wobbles back to 1 when let go (a
 /// spring, stepped by the time since its last frame; tiles at rest cost nothing).
 fn cc_jelly(i: usize, goal: f32) -> f32 {
+    // (the jelly setting: how much it swells)
+    let goal = 1.0 + (goal - 1.0) * crate::glasscap::jelly();
     let Ok(mut g) = CC_JELLY.lock() else { return 1.0 };
     let now = Instant::now();
     let k = match g.iter().position(|e| e.0 == i) {
@@ -290,17 +350,189 @@ fn milk(p: &Painter, r: Rect, rad: f32) {
 
 /// The clear Liquid Glass of the Control Center's tiles (iOS 27): only a breath of dark, so the words stay readable on
 /// any wallpaper, and a bright frost toward the top.
+/// How light the screen behind the Control Center is (0 dark - 1 light, eased) and where it is easing to: over a dark
+/// screen its frost is less white, so the glass does not look milky there.
+static CC_LIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+static CC_LIGHT_TO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+/// When the Control Center began looking at the screen behind it (it keeps drawing a moment, so the first look lands).
+static CC_LOOK_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn cc_light() -> f32 {
+    f32::from_bits(CC_LIGHT.load(Ordering::Relaxed))
+}
+
+fn cc_light_moving() -> bool {
+    let Some(at) = CC_LOOK_AT.lock().ok().and_then(|g| *g) else { return false };
+    at.elapsed().as_secs_f32() < 1.2 || (f32::from_bits(CC_LIGHT_TO.load(Ordering::Relaxed)) - cc_light()).abs() > 0.01
+}
+
+/// Each frame the menu bar's glass is placed: while the Control Center is open, look at the screen behind it and ease
+/// its frost toward that.
+fn cc_light_follow(hwnd: isize, open: bool) {
+    let mut at = CC_LOOK_AT.lock().unwrap_or_else(|p| p.into_inner());
+    if !open {
+        *at = None;
+        CC_LIGHT.store(CC_LIGHT_TO.load(Ordering::Relaxed), Ordering::Relaxed);
+        return;
+    }
+    if at.is_none() {
+        *at = Some(Instant::now());
+    }
+    drop(at);
+    crate::glasscap::set_probe(hwnd);
+    if let Some(l) = crate::glasscap::behind_luma() {
+        let t = ((l - 0.22) / 0.40).clamp(0.0, 1.0);
+        CC_LIGHT_TO.store((t * t * (3.0 - 2.0 * t)).to_bits(), Ordering::Relaxed);
+    }
+    let to = f32::from_bits(CC_LIGHT_TO.load(Ordering::Relaxed));
+    let cur = cc_light();
+    let next = if (to - cur).abs() < 0.01 { to } else { cur + (to - cur) * 0.15 };
+    CC_LIGHT.store(next.to_bits(), Ordering::Relaxed);
+}
+
+/// Settings → "Glass: clear look": the Control Center, the volume pop-up and the Sound mixer as clear glass.
+static CLEAR_GLASS: AtomicBool = AtomicBool::new(true);
+
+/// The clear look is on.
+pub(crate) fn clear_glass() -> bool {
+    CLEAR_GLASS.load(Ordering::Relaxed)
+}
+
+/// Settings → "Glass: thick look": bright rims and a soft shadow (off: the thin, dim edge).
+static THICK_GLASS: AtomicBool = AtomicBool::new(true);
+
+/// The thick look is on.
+pub(crate) fn thick_glass() -> bool {
+    THICK_GLASS.load(Ordering::Relaxed)
+}
+
+/// The video's rim, top to bottom: bright along the top, gone down the sides, bright again along the bottom.
+const THICK_TOPBOT: [(f32, Color); 6] = [
+    (0.00, Color::rgba(1.0, 1.0, 1.0, 0.50)),
+    (0.14, Color::rgba(1.0, 1.0, 1.0, 0.30)),
+    (0.34, Color::rgba(1.0, 1.0, 1.0, 0.0)),
+    (0.66, Color::rgba(1.0, 1.0, 1.0, 0.0)),
+    (0.86, Color::rgba(1.0, 1.0, 1.0, 0.32)),
+    (1.00, Color::rgba(1.0, 1.0, 1.0, 0.52)),
+];
+
+/// The video's sides: a thin dark line where the light is gone (none at the very top and bottom).
+const THICK_SIDE: [(f32, Color); 4] = [
+    (0.00, Color::rgba(0.0, 0.0, 0.0, 0.0)),
+    (0.26, Color::rgba(0.0, 0.0, 0.0, 0.17)),
+    (0.74, Color::rgba(0.0, 0.0, 0.0, 0.17)),
+    (1.00, Color::rgba(0.0, 0.0, 0.0, 0.0)),
+];
+
+/// The thick look's edge, as in the video: lit from above, so a bright line along the top and the bottom fading down
+/// the sides, a thin dark line along the sides, and only a breath of shadow outside.
+pub(crate) fn thick_rim(p: &Painter, r: Rect, rad: f32) {
+    for (d, a) in [(1.0f32, 0.06f32), (2.2, 0.03)] {
+        p.stroke_rounded(r.expand(d - 0.5).translate(0.0, d * 0.35), rad + d - 0.5, 1.4, Color::black(a));
+    }
+    // (the light comes straight from above, so the gradients run from the top edge to the bottom edge)
+    let (lx, ly) = (r.cx(), r.y - 100_000.0);
+    p.stroke_rounded_lit_from(r.inset(1.0), (rad - 1.0).max(0.0), 2.0, &THICK_SIDE, lx, ly);
+    let half: Vec<(f32, Color)> = THICK_TOPBOT.iter().map(|(t, c)| (*t, c.alpha(0.45))).collect();
+    p.stroke_rounded_lit_from(r.inset(1.9), (rad - 1.9).max(0.0), 1.0, &half, lx, ly);
+    p.stroke_rounded_lit_from(r.inset(0.75), (rad - 0.75).max(0.0), 1.5, &THICK_TOPBOT, lx, ly);
+}
+
+/// A Control Center tile being held swells: its rim is drawn swollen with it (by the rims), not here.
+fn swollen(r: Rect) -> bool {
+    CC_BULGE.lock().ok().and_then(|g| g.iter().find(|(q, _)| *q == r).map(|(_, k)| (*k - 1.0).abs() > 0.0005))
+        == Some(true)
+}
+
+/// The hairline edge of clear glass: a little brighter at the top left.
+const HAIR: [(f32, Color); 3] = [
+    (0.0, Color::rgba(1.0, 1.0, 1.0, 0.16)),
+    (0.5, Color::rgba(1.0, 1.0, 1.0, 0.0)),
+    (1.0, Color::rgba(1.0, 1.0, 1.0, 0.06)),
+];
+
+/// A piece of clear glass's own look over its live glass: what is behind lifted a touch brighter (most at the top), a little
+/// dark only over a bright screen (so white words still read), and a fine hairline edge.
+pub(crate) fn glass_skin(p: &Painter, r: Rect, rad: f32) {
+    skin(p, r, rad, true);
+}
+
+/// The clear look's glass without its thin edge (the menu bar's lists, the Control Center, the bar's widgets).
+pub(crate) fn glass_skin_bare(p: &Painter, r: Rect, rad: f32) {
+    skin(p, r, rad, false);
+}
+
+fn skin(p: &Painter, r: Rect, rad: f32, edge: bool) {
+    let k = cc_light();
+    if k > 0.01 {
+        p.fill_rounded(r, rad, Color::black(0.16 * k));
+    }
+    // (with the live glass running, the frost is made in the glass, only where the screen behind has detail)
+    if !crate::glasscap::running() {
+        if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
+            p.fill_geometry_vgrad(
+                &g,
+                r.y,
+                r.bottom(),
+                &[(0.0, Color::white(0.10)), (0.5, Color::white(0.055)), (1.0, Color::white(0.045))],
+            );
+        }
+    }
+    // (the thick look: its own rim instead of the thin edge)
+    if thick_glass() {
+        if !swollen(r) {
+            thick_rim(p, r, rad);
+        }
+        return;
+    }
+    let e = r.inset(0.5);
+    let er = (rad - 0.5).max(0.0);
+    if edge {
+        p.stroke_rounded(e, er, 1.0, Color::white(0.13));
+        p.stroke_rounded_lit_corners(e, er, 1.0, &HAIR);
+    } else {
+        // (a thin, sharp, very dim edge)
+        p.stroke_rounded(e, er, 1.0, Color::white(0.07));
+    }
+}
+
 fn milk_clear(p: &Painter, r: Rect, rad: f32) {
-    p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a() * 0.40));
+    // (the clear look: clear glass instead of the frost)
+    if clear_glass() {
+        glass_skin_bare(p, r, rad);
+        return;
+    } // (as in the screenshot: a lighter, whiter frost, only a breath of dark so the words still read)
+      // (over a dark screen: a little more dark and less white, so it reads as clear glass, not milk)
+    let k = cc_light();
+    let w = 0.40 + 0.60 * k;
+    p.fill_rounded(r, rad, Color::rgba(0.0, 0.0, 0.0, card_a() * (0.22 + 0.55 * (1.0 - k))));
     if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, rad)) {
         p.fill_geometry_vgrad(
             &g,
             r.y,
             r.bottom(),
-            &[(0.0, Color::white(0.17)), (0.45, Color::white(0.09)), (1.0, Color::white(0.06))],
+            &[(0.0, Color::white(0.24 * w)), (0.45, Color::white(0.13 * w)), (1.0, Color::white(0.10 * w))],
         );
     }
+    // a soft band of light just inside the rim (top left and bottom right), so it reads as thick glass
+    if thick_glass() {
+        if !swollen(r) {
+            thick_rim(p, r, rad);
+        }
+    } else if CC_RIMS.load(Ordering::Relaxed) {
+        lit_edge(p, r.inset(2.5), (rad - 2.5).max(0.0), 3.5, &LIT_SOFT);
+    }
 }
+
+/// The soft light just inside a tile's rim.
+const LIT_SOFT: [(f32, Color); 6] = [
+    (0.00, Color::rgba(1.0, 1.0, 1.0, 0.13)),
+    (0.16, Color::rgba(1.0, 1.0, 1.0, 0.05)),
+    (0.36, Color::rgba(1.0, 1.0, 1.0, 0.0)),
+    (0.64, Color::rgba(1.0, 1.0, 1.0, 0.0)),
+    (0.84, Color::rgba(1.0, 1.0, 1.0, 0.045)),
+    (1.00, Color::rgba(1.0, 1.0, 1.0, 0.11)),
+];
 
 /// How far a switch's knob is lifted into glass (0 - 1): up at once when flipped, down once it has arrived.
 fn radio_lift(wifi: bool) -> f32 {
@@ -390,8 +622,11 @@ fn menus_moving() -> bool {
         || name_moving()
         || crate::toasts::moving()
         || cc_lift_moving()
+        || crate::modules::widgets::jelly_moving()
+        || cc_show_moving()
         || cc_jelly_moving()
         || PLAYER_ON.load(Ordering::Relaxed)
+        || cc_light_moving()
 }
 /// The song's place and length for the big player: (seconds played, length in seconds, when that was read).
 static MEDIA_TL: Mutex<(f32, f32, Option<Instant>)> = Mutex::new((0.0, 0.0, None));
@@ -442,6 +677,10 @@ fn draw_player(p: &mut Painter, win_w: f32, hot: Option<Hit>, lay: &mut Lay, see
     let f = if dur > 0.5 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
     let f = seek.unwrap_or(f);
     let pos = if seek.is_some() { f * dur } else { pos };
+    crate::modules::widgets::knob_show(cc_show(
+        Hit::Seek,
+        hot == Some(Hit::Seek) || CC_DRAG.load(Ordering::Relaxed) == 3,
+    ));
     crate::modules::widgets::glass_slider(
         p,
         tr,
@@ -644,6 +883,119 @@ fn draw_gallery(
     r
 }
 
+/// Which kind of widget the widget gallery shows (an index into `WGAL_KINDS`).
+static WGAL_KIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The kinds of widget in the widget gallery's side bar (as the Control Center's gallery).
+const WGAL_KINDS: [(&str, Icon); 4] = [
+    ("All Widgets", Icon::Grid),
+    ("Clock & Calendar", Icon::Timer),
+    ("System", Icon::Cpu),
+    ("Media & Timers", Icon::Music),
+];
+
+/// Which kind (in `WGAL_KINDS`) a widget is.
+fn wid_kind(w: Wid) -> usize {
+    match w {
+        Wid::Calendar | Wid::Clock | Wid::World | Wid::Month | Wid::Year => 1,
+        Wid::Battery | Wid::Processor | Wid::Memory | Wid::Uptime | Wid::Network => 2,
+        Wid::Playing | Wid::Timer => 3,
+    }
+}
+
+/// A widget's symbol in the gallery.
+fn wid_icon(w: Wid) -> Icon {
+    match w {
+        Wid::Calendar | Wid::Month => Icon::Grid,
+        Wid::Clock | Wid::Timer => Icon::Timer,
+        Wid::Battery => Icon::Bolt,
+        Wid::Processor => Icon::Cpu,
+        Wid::Memory => Icon::Ram,
+        Wid::Playing => Icon::Music,
+        Wid::World => Icon::Globe,
+        Wid::Year => Icon::Pulse,
+        Wid::Uptime => Icon::Refresh,
+        Wid::Network => Icon::Wifi,
+    }
+}
+
+/// The gallery of widgets (Edit Widgets → Add Widget), the same window as the Control Center's gallery of controls: a
+/// glass window beside the notification center with the kinds of widgets down the left and the widgets of the chosen kind
+/// as round buttons with their names; a click adds one. "Done" goes back to the widgets. Returns where the window is.
+fn draw_wid_gallery(p: &mut Painter, win_w: f32, hot: Option<Hit>, missing: &[Wid], lay: &mut Lay) -> Rect {
+    let white = Color::white(0.96);
+    let kind = WGAL_KIND.load(Ordering::Relaxed).min(WGAL_KINDS.len() - 1);
+    let (w, h) = (640.0, 440.0);
+    let x = (win_w - 447.4 - w - 24.0).max(16.0);
+    let r = Rect::new(x, 110.0, w, h);
+    tile(p, lay, r, 28.0, false);
+    // the side bar
+    let side = Rect::new(r.x + 10.0, r.y + 10.0, 178.0, r.h - 20.0);
+    p.fill_rounded(side, 19.0, Color::white(0.05));
+    for (i, (name, icon)) in WGAL_KINDS.iter().enumerate() {
+        let row = Rect::new(side.x + 6.0, side.y + 10.0 + i as f32 * 36.0, side.w - 12.0, 32.0);
+        // (the widget gallery's kinds are told apart from the controls' by 100 and up)
+        let hk = Hit::GalKind(100 + i);
+        if i == kind {
+            p.fill_rounded(row, 10.0, Color::white(0.16));
+        } else if hot == Some(hk) {
+            p.fill_rounded(row, 10.0, Color::white(0.07));
+        }
+        p.icon(*icon, Rect::centered(row.x + 17.0, row.cy(), 15.0, 15.0), Color::white(0.85));
+        p.text(name, Rect::new(row.x + 34.0, row.y, row.w - 38.0, row.h), &TextStyle::new(13.0, white).medium());
+        lay.hits.push((row, hk));
+    }
+    // the widgets of that kind (only the ones not yet shown)
+    let area = Rect::new(side.right() + 18.0, r.y + 18.0, r.right() - side.right() - 36.0, r.h - 18.0 - 64.0);
+    p.text(WGAL_KINDS[kind].0, Rect::new(area.x, area.y, area.w, 22.0), &TextStyle::new(15.0, white).semibold());
+    let shown: Vec<(usize, Wid)> =
+        missing.iter().copied().enumerate().filter(|(_, w)| kind == 0 || wid_kind(*w) == kind).collect();
+    if shown.is_empty() {
+        p.text(
+            "Everything here is already in your widgets",
+            Rect::new(area.x, area.y + 40.0, area.w, 20.0),
+            &TextStyle::new(13.0, Color::white(0.5)),
+        );
+    }
+    let cols = 4usize;
+    let cw = area.w / cols as f32;
+    for (n, (i, wd)) in shown.iter().enumerate() {
+        let (col, row) = (n % cols, n / cols);
+        let top = area.y + 36.0 + row as f32 * 92.0;
+        if top + 84.0 > area.bottom() {
+            break;
+        }
+        let (cx, cy) = (area.x + cw * (col as f32 + 0.5), top + 28.0);
+        let hk = Hit::Row(2 + i);
+        p.fill_circle(cx, cy, 26.0, Color::white(if hot == Some(hk) { 0.24 } else { 0.14 }));
+        p.stroke_circle(cx, cy, 25.5, 1.0, Color::white(0.18));
+        p.icon(wid_icon(*wd), Rect::centered(cx, cy, 24.0, 24.0), white);
+        p.text(
+            wid_label(*wd),
+            Rect::new(cx - cw * 0.5, cy + 32.0, cw, 18.0),
+            &TextStyle::new(11.5, Color::white(0.85)).center(),
+        );
+        lay.hits.push((Rect::centered(cx, cy + 12.0, cw - 6.0, 84.0), hk));
+    }
+    // the bottom: what to do, and Done (the gallery's "Close" row: back to the widgets, still editing)
+    let foot = r.bottom() - 48.0;
+    p.fill_rounded(Rect::new(area.x, foot - 8.0, area.w, 1.0), 0.5, Color::white(0.10));
+    p.text(
+        "Click a widget to add it",
+        Rect::new(area.x, foot, area.w - 100.0, 32.0),
+        &TextStyle::new(12.0, Color::white(0.55)),
+    );
+    let done = Rect::new(r.right() - 18.0 - 86.0, foot + 1.0, 86.0, 30.0);
+    let close = Hit::Row(2 + missing.len().max(1) + 1);
+    p.fill_rounded(done, 15.0, if hot == Some(close) { Color::rgba(0.25, 0.60, 1.0, 1.0) } else { BLUE });
+    p.text("Done", done, &TextStyle::new(13.5, white).semibold().center());
+    lay.hits.push((done, close));
+    r
+}
+
+/// The widgets' one accent (monochrome, as macOS 27's widgets in that look).
+const MONO: Color = Color::rgba(1.0, 1.0, 1.0, 0.86);
+
 /// The facts shown by About This PC: (label, value).
 static ABOUT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// Dark mode: 1 on, 0 off, -1 not known.
@@ -711,15 +1063,15 @@ const FONT: f32 = 17.9;
 const CAP_PAD: f32 = 12.5;
 /// Space between two titles (text edge to text edge).
 const TITLE_GAP: f32 = 28.0;
-const ROW_H: f32 = 30.0;
-const SEP_H: f32 = 14.0;
+const ROW_H: f32 = 37.0;
+const SEP_H: f32 = 17.0;
 const PANEL_PAD: f32 = 5.0;
 const PANEL_TOP: f32 = 41.0;
 const PANEL_R: f32 = 18.0;
 /// The menus: one panel of dark frosted glass with these corners (the macOS 27 look, in dark).
 const MAC_MENUS: bool = true;
 const MENU_R: f32 = 26.0;
-const MENU_W: f32 = 236.0;
+const MENU_W: f32 = 280.0;
 /// The window is this tall, so a panel has room to open.
 const WIN_H: f32 = 840.0;
 /// The strip of the screen edge (device pixels) that wakes a hidden bar.
@@ -1549,6 +1901,8 @@ struct Lay {
     glass: Vec<(Rect, f32, f32)>,
     /// Tiles and cards that get the bending glass edge: rectangle and corner radius.
     rims: Vec<(Rect, f32)>,
+    /// Menus of clear liquid glass (the clear look): rectangle and corner radius.
+    menus: Vec<(Rect, f32)>,
     /// The "Add" button while editing (the gallery opens under it).
     add: Rect,
 }
@@ -1559,6 +1913,8 @@ pub enum BarCmd {
     /// The Siri icon was clicked: the screen pixel it sits at (centre x) and the bar's bottom edge.
     Siri(i32, i32),
     Volume(f32),
+    /// The volume pop-up's speaker icon was clicked: the next output.
+    NextOutput,
     Brightness(u8),
 }
 
@@ -1794,7 +2150,7 @@ impl MenuBar {
         self.ui_scale = ui_scale;
         if old_hide != cfg.auto_hide || !self.shown {
             self.region = None;
-            self.hide_t = if cfg.auto_hide { 1.0 } else { 0.0 };
+            self.hide_t = 1.0;
             self.hide_to = self.hide_t;
             self.stop_poll();
         }
@@ -1830,6 +2186,50 @@ impl MenuBar {
 
     // -- geometry ------------------------------------------------------------------------------
 
+    /// What the pop-ups asked for (a volume, a brightness, the next output) goes to the app.
+    fn take_toast_cmds(&mut self) {
+        if let Some(v) = crate::toasts::take_volume() {
+            self.cmds.push(BarCmd::Volume(v));
+        }
+        if let Some(b) = crate::toasts::take_brightness() {
+            self.cmds.push(BarCmd::Brightness(b));
+        }
+        if crate::toasts::take_next_output() {
+            self.cmds.push(BarCmd::NextOutput);
+        }
+        if crate::toasts::take_quit() {
+            self.cmds.push(BarCmd::Quit);
+        }
+    }
+
+    /// "Always show" reserves the bar's strip at the top of the screen (as the taskbar does at the bottom), so windows that
+    /// fill the screen start below it; otherwise the reservation is given back.
+    fn appbar(&self, on: bool) {
+        use windows::Win32::UI::Shell::{SHAppBarMessage, APPBARDATA};
+        let was = APPBAR_ON.swap(on, Ordering::Relaxed);
+        unsafe {
+            let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.hwnd, ..Default::default() };
+            if !on {
+                if was {
+                    SHAppBarMessage(1, &mut abd); // ABM_REMOVE
+                }
+                RESERVED_PX.store(0, Ordering::Relaxed);
+                return;
+            }
+            if !was {
+                SHAppBarMessage(0, &mut abd); // ABM_NEW
+            }
+            let (x, y, w, _) = self.win_px;
+            let h = (BAR_H * self.scale).ceil() as i32;
+            abd.uEdge = 1; // ABE_TOP
+            abd.rc = windows::Win32::Foundation::RECT { left: x, top: y, right: x + w, bottom: y + h };
+            SHAppBarMessage(2, &mut abd); // ABM_QUERYPOS
+            abd.rc.bottom = abd.rc.top + h;
+            SHAppBarMessage(3, &mut abd); // ABM_SETPOS
+            RESERVED_PX.store(h, Ordering::Relaxed);
+        }
+    }
+
     fn place(&mut self) {
         if self.mon.is_invalid() {
             return;
@@ -1859,6 +2259,8 @@ impl MenuBar {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
         }
+        // (always show: the bar's strip is reserved; auto-hide: it is given back)
+        self.appbar(!self.cfg.auto_hide);
         self.set_region();
         self.raise();
     }
@@ -1907,7 +2309,7 @@ impl MenuBar {
     }
 
     fn hidden(&self) -> bool {
-        self.cfg.auto_hide && self.hide_t > 0.99 && self.hide_to > 0.5 && self.open.is_none() && self.pan.is_none()
+        self.hide_t > 0.99 && self.hide_to > 0.5 && self.open.is_none() && self.pan.is_none()
     }
 
     /// Clicks land on the bar (and on an open panel); a hidden bar only keeps a thin strip at the top edge.
@@ -1928,7 +2330,9 @@ impl MenuBar {
         let (wpx, hpx) = (self.win_px.2, self.win_px.3);
         let bottom = match mode {
             1 => hpx,
-            2 => STRIP_PX.ceil() as i32,
+            // (auto-hide: a thin strip at the edge wakes it; always show: its whole black strip)
+            2 if self.cfg.auto_hide => STRIP_PX.ceil() as i32,
+            2 => (BAR_H * self.scale).ceil() as i32,
             _ => ((BAR_H + 2.0) * self.scale).ceil() as i32,
         };
         unsafe {
@@ -2152,15 +2556,50 @@ impl MenuBar {
         let under = BAR_LIVE_ONLY && self.notch_over();
         // copies, so the painter (which borrows the resources) does not hold up reading the rest
         let (sc, win_w) = (self.scale, self.win_w);
-        let dy = -self.hide_t * (BAR_H + 2.0);
+        // (always show: it never slides; it fades in and out over its black strip)
+        let reserve = !self.cfg.auto_hide;
+        let ht = self.hide_t.clamp(0.0, 1.0);
+        let dy = if reserve { 0.0 } else { -self.hide_t * (BAR_H + 2.0) };
         let (pan, hot, armed) = (self.pan, self.hot, self.armed);
         // the spring already eases; the words and fills come in a little faster than the panel grows
         let e = self.pan_t.clamp(0.0, 1.0);
-        let fa = (e * 1.5).min(1.0);
+        // (only a Control Center button's menu morphs: everything else opens the way it always did)
+        let morphing =
+            matches!(self.pan, Some(Panel::Ctl(_) | Panel::Focus)) && MORPH_O.lock().ok().and_then(|g| *g).is_some();
+        // (while it morphs, the contents come in once the shape has nearly formed)
+        let fa = if morphing {
+            let u = ((e - 0.10) / 0.55).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            (e * 1.5).min(1.0)
+        };
         let rim_a = self.rim_a;
         let blur_a = self.blur_a;
         let cards = self.lay.rims.clone();
         CARD_A.store(self.cfg.glass_blur.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        CC_RIMS.store(self.cfg.cc_rims, Ordering::Relaxed);
+        CLEAR_GLASS.store(self.cfg.clear_glass, Ordering::Relaxed);
+        THICK_GLASS.store(self.cfg.thick_glass, Ordering::Relaxed);
+        crate::glasscap::set_thick_glass(self.cfg.thick_glass);
+        crate::glasscap::set_lite(self.cfg.glass_lite);
+        // (a panel or a pop-up open: its glass shows the desktop widgets)
+        crate::glasscap::see_widgets(self.pan.is_some() || crate::toasts::active());
+        // (clear glass blurs more gently: 5 px instead of 8)
+        crate::glasscap::set_cc_blur(if self.cfg.clear_glass { 8.0 } else { 8.0 });
+        crate::glasscap::set_clear_bend(self.cfg.clear_glass);
+        // (a fifth of a Control Center button, 78 dips)
+        crate::glasscap::set_clear_band(30.0 * self.scale);
+        crate::glasscap::set_corner_extra(if self.cfg.cc_rims { 0.0 } else { 0.8 });
+        // (where the pointer is, for the highlights and the press glow)
+        {
+            let mut pt = POINT::default();
+            let ok = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok()
+                    && windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt).as_bool()
+            };
+            let s = self.scale.max(0.1);
+            crate::gfx::set_pointer(ok.then(|| (pt.x as f32 / s, pt.y as f32 / s)));
+        }
         let (app, exe, kind) = (self.app_name.clone(), self.exe.clone(), self.kind);
         let (clock, battery, lang) = (self.clock.clone(), self.battery, self.lang.clone());
         let (notch_half, opacity) = (self.notch_half, self.cfg.opacity);
@@ -2195,7 +2634,25 @@ impl MenuBar {
                 *g = None;
             }
         }
-        let cc_zoom = if matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(Ctl::Media))) {
+        // iOS 27's liquid morph: grown out of the press's spot from a small drop (the spring's overshoot is the jelly)
+        let morph: Option<(f32, f32, f32)> = if morphing {
+            MORPH_O.lock().ok().and_then(|g| *g).map(|(ox, oy)| (0.86 + 0.14 * pan_raw().max(0.0), ox, oy))
+        } else {
+            None
+        };
+        // (the drop is drawn out of the button: taller and narrower halfway through, round again at both ends)
+        let mw = match morph {
+            Some((zs, _, _)) => {
+                let b = ((zs - 0.86) / 0.14).clamp(0.0, 1.0);
+                0.03 * (std::f32::consts::PI * b).sin()
+            }
+            None => 0.0,
+        };
+        let cc_zoom = if morph.is_some() {
+            morph
+        } else if matches!(self.pan, Some(Panel::Control | Panel::Clock | Panel::Ctl(Ctl::Media)))
+            || self.pan.is_some_and(|k| k.is_dropdown() && !matches!(k, Panel::AddCtl | Panel::ClockEdit))
+        {
             let lp = self.lay.panel;
             let (zx, zy) = if lp.w > 1.0 { (lp.cx(), lp.cy()) } else { (self.win_w - 199.0, 300.0) };
             Some((1.0 + 0.06 * (1.0 - e), zx, zy))
@@ -2217,6 +2674,7 @@ impl MenuBar {
         // what a dropdown holds, read before the painter takes the resources
         let list = pan.filter(|k| k.is_dropdown()).map(|k| self.items(k));
         let gal: Vec<Ctl> = if pan == Some(Panel::AddCtl) { self.missing_ctls() } else { Vec::new() };
+        let wgal: Vec<Wid> = if pan == Some(Panel::ClockEdit) { self.missing_wids() } else { Vec::new() };
         let (dc, _) = match self.host.begin_draw() {
             Ok(v) => v,
             Err(err) => {
@@ -2228,11 +2686,19 @@ impl MenuBar {
         // the pieces of live blur of the pop-ups under the bar (volume, banners, the screenshot thumbnail)
         let toast_glass: Vec<(Rect, f32, f32)>;
         {
+            crate::modules::widgets::live_knobs_begin();
             let mut p = Painter::new(dc, gfx, &mut self.res, sc, 0.0, 0.0);
             // the menus, their lists and Control Center get Apple's smooth corners
             p.smooth = true;
             p.clear();
             p.set_local(1.0, 0.0, 0.0, 0.0, dy);
+            // (always show: the strip is black like the bezel while the pointer is away, and the bar fades in over it)
+            if reserve && ht > 0.001 {
+                p.fill_rect(Rect::new(0.0, 0.0, win_w, BAR_H + 1.0), Color::black(ht));
+            }
+            if reserve {
+                p.alpha *= 1.0 - ht;
+            }
             // dark words over something light, white words over something dark (each half on its own)
             let (ink_l, ink_r) = (ink(dark_l), ink(dark_r));
             let inv_r = ink(!dark_r);
@@ -2391,7 +2857,7 @@ impl MenuBar {
                 if pn == Panel::Ctl(Ctl::Media) {
                     // the big player: the size of the Control Center, in its place, with the same zoom
                     match cc_zoom {
-                        Some((zs, zx, zy)) => p.set_local(zs, zx, zy, 0.0, dy),
+                        Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
                         None => p.set_local(s, win_w - 199.0, 54.0, 0.0, off),
                     }
                     p.alpha = fa;
@@ -2420,20 +2886,19 @@ impl MenuBar {
                             let gr = draw_gallery(&mut p, win_w, hot, &gal, battery, &mut lay);
                             lay.panel = behind.union(&gr);
                         } else {
-                            let a = lay.add;
-                            let x = a.x.min(win_w - MENU_W - 6.0).max(4.0);
-                            let top = a.bottom() + 8.0;
-                            p.set_local(s, x + MENU_W * 0.5, top, 0.0, off);
+                            // (the widget gallery: the same glass window as the Control Center's, beside the widgets)
+                            p.set_local(1.0, 0.0, 0.0, 0.0, dy);
                             p.alpha = fa;
-                            let (panel, rows) = menu_list(&mut p, &mut lay, gmenus, x, top, MENU_W, items, hot, armed);
-                            for (r, k) in rows {
-                                lay.hits.push((r, Hit::Row(k)));
-                            }
-                            lay.panel = behind.union(&panel);
+                            let gr = draw_wid_gallery(&mut p, win_w, hot, &wgal, &mut lay);
+                            lay.panel = behind.union(&gr);
                         }
                     } else {
                         let (x, w, top) = drop_geom(pn, capr, win_w);
-                        p.set_local(s, x + w * 0.5, top, 0.0, off);
+                        // (as the Control Center: in from a little larger, settling as it fades in)
+                        match cc_zoom {
+                            Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
+                            None => p.set_local(s, x + w * 0.5, top, 0.0, off),
+                        }
                         p.alpha = fa;
                         draw_blurs(&mut p, &self.blurs, &cards, blur_a);
                         let (panel, rows) = menu_list(&mut p, &mut lay, gmenus, x, top, w, items, hot, armed);
@@ -2445,7 +2910,7 @@ impl MenuBar {
                 } else {
                     let (ox, oy) = if pn == Panel::Clock { (win_w - 335.0, 56.0) } else { (win_w - 199.0, 54.0) };
                     match cc_zoom {
-                        Some((zs, zx, zy)) => p.set_local(zs, zx, zy, 0.0, dy),
+                        Some((zs, zx, zy)) => morph_local(&mut p, zs, zx, zy, dy, mw),
                         None => p.set_local(s, ox, oy, 0.0, off),
                     }
                     p.alpha = fa;
@@ -2479,6 +2944,9 @@ impl MenuBar {
             p.alpha = 1.0;
             toast_glass = crate::toasts::draw(&mut p, win_w, BAR_H);
         }
+        // the lifted knobs of the sliders and switches get real glass (a lens: bent and lightly blurred), over the tiles
+        let knob_from = lay.glass.len();
+        lay.glass.extend(crate::modules::widgets::live_knobs_take().into_iter().filter(|k| k.2 > 0.02));
         if let Err(err) = self.host.end_draw() {
             crate::log!("menubar: end_draw failed: {err}");
         }
@@ -2503,6 +2971,24 @@ impl MenuBar {
                     }
                     None => (r, *rad * k),
                 };
+                // (while it morphs the glass is rounder: a drop growing into the panel's shape)
+                let rad = match morph {
+                    Some((zs, _, _)) if zs < 0.999 => {
+                        let b = ((zs - 0.86) / 0.14).clamp(0.0, 1.0);
+                        let b = b * b * (3.0 - 2.0 * b);
+                        let round = rad + (r.w.min(r.h) * 0.5 - rad) * 0.35;
+                        round + (rad - round) * b
+                    }
+                    _ => rad,
+                };
+                // (and stretched like the panel)
+                let (r, rad) = match morph {
+                    Some((_, zx, zy)) if mw > 0.001 => {
+                        let (sx, sy) = (1.0 - mw, 1.0 + mw);
+                        (Rect::new(zx + (r.x - zx) * sx, zy + (r.y - zy) * sy, r.w * sx, r.h * sy), rad * sx)
+                    }
+                    _ => (r, rad),
+                };
                 (Rect::new(r.x * sc, (r.y + dy) * sc, r.w * sc, r.h * sc), rad * sc, op * eg * keep)
             })
             .collect();
@@ -2516,7 +3002,13 @@ impl MenuBar {
         // stops; it runs on under the notch when the notch is in front, otherwise it stops right at the notch's edges
         if BAR_LIVE_ONLY {
             let (by, bh) = (dy * sc, BAR_H * sc);
-            let bar_op = if self.hide_t >= 0.99 { 0.0 } else { 1.0 };
+            let bar_op = if reserve {
+                1.0 - ht
+            } else if self.hide_t >= 0.99 {
+                0.0
+            } else {
+                1.0
+            };
             let strips: Vec<Rect> = if under {
                 vec![Rect::new(0.0, by, win_w * sc, bh)]
             } else {
@@ -2531,8 +3023,23 @@ impl MenuBar {
         let styles: Vec<u8> = lay
             .glass
             .iter()
-            .map(|(r, rad, _)| if lay.rims.iter().any(|(q, qr)| q == r && qr == rad) { 2 } else { 0 })
+            .enumerate()
+            .map(|(i, (r, rad, _))| {
+                if i >= knob_from {
+                    6
+                } else if lay.rims.iter().any(|(q, qr)| q == r && qr == rad)
+                    || lay.menus.iter().any(|(q, qr)| q == r && qr == rad)
+                {
+                    // (clearer than Windows' blur: the app's own light blur, with rich colour)
+                    8
+                } else {
+                    0
+                }
+            })
             .collect();
+        cc_light_follow(self.hwnd.0 as isize, styles.iter().any(|s| s & 15 == 8));
+        // (the pop-ups' glass: the volume and brightness pop-up has the Control Center's frosted glass)
+        let styles: Vec<u8> = styles.into_iter().chain(crate::toasts::glass_styles()).collect();
         self.host.set_glass_styles(&styles);
         self.host.set_glass(&shapes);
         crate::toasts::set_bar(self.hwnd);
@@ -2625,6 +3132,20 @@ impl MenuBar {
             Some(k) => {
                 if prev != Some(k) {
                     crate::haptic::tick();
+                    // (opened by a press just now: it grows out of where the press was)
+                    let at = PRESS_AT
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .filter(|p| p.2.elapsed().as_secs_f32() < 0.6)
+                        .map(|p| (p.0, p.1));
+                    // (back from a control's menu: it all goes back through the button that opened the menu)
+                    let back = k == Panel::Control && prev.is_some_and(|q| matches!(q, Panel::Ctl(_) | Panel::Focus));
+                    if !back {
+                        if let Ok(mut g) = MORPH_O.lock() {
+                            *g = at;
+                        }
+                    }
                 }
                 // moving between the Control Center and a control's menu (or the big player): the old panel goes first,
                 // then the new one comes in, so nothing jumps
@@ -2670,9 +3191,7 @@ impl MenuBar {
                 }
                 // an open panel keeps the bar in view
                 self.hide_to = 0.0;
-                if self.cfg.auto_hide {
-                    self.start_poll();
-                }
+                self.start_poll();
             }
             None => {
                 self.pan_to = 0.0;
@@ -2689,7 +3208,7 @@ impl MenuBar {
         }
         self.region = None;
         self.set_region();
-        if pn.is_none() && self.cfg.auto_hide {
+        if pn.is_none() {
             self.start_poll();
         }
     }
@@ -2868,10 +3387,11 @@ impl MenuBar {
             && (self.rims.is_empty() || self.rim_a >= 1.0)
             && (self.blurs.is_empty() || self.blur_a >= 1.0)
             && !menus_moving()
+            && self.drag.is_none()
         {
             self.stop_anim();
             self.set_region();
-            if self.cfg.auto_hide && self.hide_to < 0.5 && !self.poll_on {
+            if self.hide_to < 0.5 && !self.poll_on {
                 self.start_poll();
             }
         }
@@ -3190,7 +3710,10 @@ impl MenuBar {
         match act {
             Act::None => {}
             Act::Run(c) => {
-                if c.contains(' ') {
+                if c == "dn:mixer" {
+                    // (the app's own floating mixer, not Windows')
+                    crate::toasts::open_mixer();
+                } else if c.contains(' ') {
                     crate::sys::shell_run(c);
                 } else {
                     crate::sys::shell_open(c);
@@ -3417,6 +3940,7 @@ impl MenuBar {
                     }
                 }
             }
+            Hit::GalKind(k) if k >= 100 => WGAL_KIND.store(k - 100, Ordering::Relaxed),
             Hit::GalKind(k) => GAL_KIND.store(k, Ordering::Relaxed),
             Hit::Seek => {}
             Hit::Wifi => self.toggle_radio(true),
@@ -3600,8 +4124,30 @@ impl MenuBar {
                 self.redraw(gfx);
                 Some(LRESULT(0))
             }
+            WM_MOUSEWHEEL => {
+                // (the wheel or the trackpad over the volume or brightness pop-up steps its level)
+                let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+                let sx = (lp.0 & 0xFFFF) as u16 as i16 as i32;
+                let sy = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let (x, y) = ((sx - self.win_px.0) as f32 / self.scale, (sy - self.win_px.1) as f32 / self.scale);
+                if crate::toasts::wheel(x, y, delta) {
+                    self.take_toast_cmds();
+                    self.start_anim();
+                    return Some(LRESULT(0));
+                }
+                None
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = self.point(lp);
+                // (a slider of the pop-ups being dragged follows; over the pop-ups their knobs show)
+                if crate::toasts::drag_to(x, y) {
+                    self.take_toast_cmds();
+                    self.start_anim();
+                    return Some(LRESULT(0));
+                }
+                if crate::toasts::active() && crate::toasts::zone(self.win_w).contains(x, y) {
+                    self.start_anim();
+                }
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3616,7 +4162,7 @@ impl MenuBar {
                 }
                 // a hidden bar comes back when the pointer rests on the top edge for a moment (so that
                 // passing over it to a window's close button does nothing)
-                if self.cfg.auto_hide && self.hide_to > 0.5 && self.reveal.is_none() {
+                if self.hide_to > 0.5 && self.reveal.is_none() {
                     self.reveal = Some(Instant::now());
                     unsafe {
                         SetTimer(Some(self.hwnd), T_REVEAL, 50, None);
@@ -3628,11 +4174,12 @@ impl MenuBar {
                 if let Some((h, track)) = self.drag {
                     let v = self.slider_value(track, x, y);
                     self.drag_value = v;
-                    if h == Hit::Sound {
+                    if h == Hit::Sound && (v - self.volume).abs() > 0.002 {
                         self.volume = v;
                         self.cmds.push(BarCmd::Volume(v));
                     }
-                    self.redraw(gfx);
+                    // (drawn at the screen's pace while it is dragged, never once per mouse move, so it never falls behind)
+                    self.start_anim();
                     return Some(LRESULT(0));
                 }
                 if let Some(cur) = self.open {
@@ -3657,6 +4204,9 @@ impl MenuBar {
                     }
                     if redraw {
                         self.redraw(gfx);
+                    } else if crate::glasscap::light_follow() && self.in_panel(x, y) {
+                        // (the highlights follow the pointer: one frame per screen refresh)
+                        self.start_anim();
                     }
                 }
                 Some(LRESULT(0))
@@ -3667,7 +4217,18 @@ impl MenuBar {
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = self.point(lp);
+                if let Ok(mut g) = PRESS_AT.lock() {
+                    *g = Some((x, y, std::time::Instant::now()));
+                }
+                PRESS_DOWN.store(true, Ordering::Relaxed);
                 if self.open.is_none() && crate::toasts::click(x, y) {
+                    self.take_toast_cmds();
+                    // (a slider being dragged keeps the mouse, even off the pop-up)
+                    if crate::toasts::dragging() {
+                        unsafe {
+                            let _ = SetCapture(self.hwnd);
+                        }
+                    }
                     return Some(LRESULT(0));
                 }
                 if self.bar_at(x, y) == Some(Bar::Side(Side::Siri)) {
@@ -3729,6 +4290,15 @@ impl MenuBar {
             }
             WM_LBUTTONUP => {
                 let (x, y) = self.point(lp);
+                PRESS_DOWN.store(false, Ordering::Relaxed);
+                let was_drag = crate::toasts::dragging();
+                crate::toasts::release();
+                self.take_toast_cmds();
+                if was_drag && self.open.is_none() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 let down = self.pressed.take();
                 if let Some((h, _)) = self.drag.take() {
                     if h == Hit::Seek {
@@ -3829,13 +4399,16 @@ impl MenuBar {
                     && pt.x >= wx
                     && pt.x < wx + ww
                     && pt.y >= wy
-                    && pt.y <= wy + STRIP_PX as i32 + 2;
+                    && pt.y <= wy + if self.cfg.auto_hide { STRIP_PX as i32 + 2 } else { (BAR_H * self.scale) as i32 };
                 if self.hide_to <= 0.5 || !at_edge {
                     self.reveal = None;
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_REVEAL);
                     }
-                } else if self.reveal.is_some_and(|t| t.elapsed().as_secs_f32() >= REVEAL_SECS) {
+                } else if self
+                    .reveal
+                    .is_some_and(|t| t.elapsed().as_secs_f32() >= if self.cfg.auto_hide { REVEAL_SECS } else { 0.12 })
+                {
                     self.reveal = None;
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_REVEAL);
@@ -3849,7 +4422,7 @@ impl MenuBar {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == T_POLL => {
-                if !self.cfg.auto_hide || self.hide_to > 0.5 {
+                if self.hide_to > 0.5 {
                     self.stop_poll();
                 } else if self.drag.is_some() || self.pointer_near() {
                     self.away = None;
@@ -4111,15 +4684,20 @@ impl MenuBar {
                 } else {
                     format!("Battery Health: {health}% ({})", if health >= 80 { "Normal" } else { "Worn" })
                 };
+                // (as macOS 27's battery menu: the name with the charge, where the power comes from, then the energy mode)
+                let info = |s: &str| It { style: 8, ..dim(s) };
                 let mut v = vec![
-                    dim(&format!("Battery: {pct}%")),
-                    dim(&format!("Power Source: {}", if ac { "Power Adapter" } else { "Battery" })),
-                    dim(&status),
-                    dim(&hl),
+                    It { style: 7, hint: format!("{pct}%"), ..dim("Battery") },
+                    info(&format!("Power Source: {}", if ac { "Power Adapter" } else { "Battery" })),
+                    info(&status),
+                    info(&hl),
                 ];
                 if cycles > 0 {
-                    v.push(dim(&format!("Charge Cycles: {cycles}")));
+                    v.push(info(&format!("Charge Cycles: {cycles}")));
                 }
+                v.push(sep());
+                v.push(It { style: 2, ..dim("Energy Mode") });
+                v.push(It { style: 9, ..it("Energy Saver", "", run("ms-settings:batterysaver")) });
                 v.push(sep());
                 v.push(it("Battery Settings\u{2026}", "", run("ms-settings:batterysaver")));
                 v
@@ -4470,7 +5048,7 @@ impl MenuBar {
                 }
                 v.push(sep());
                 v.push(it("Mute", "", keys(false, false, false, 0xAD)));
-                v.push(it("Volume Mixer", "", run("sndvol.exe")));
+                v.push(it("Volume Mixer", "", run("dn:mixer")));
             }
             Ctl::Battery => {
                 match self.battery {
@@ -4556,7 +5134,7 @@ impl MenuBar {
                 v.push(it("Volume Up", "", keys(false, false, false, 0xAF)));
                 v.push(it("Volume Down", "", keys(false, false, false, 0xAE)));
                 v.push(sep());
-                v.push(it("Volume Mixer", "", run("sndvol.exe")));
+                v.push(it("Volume Mixer", "", run("dn:mixer")));
             }
         }
         v
@@ -4584,6 +5162,7 @@ impl MenuBar {
 
 impl Drop for MenuBar {
     fn drop(&mut self) {
+        self.appbar(false);
         unsafe {
             FRAME_GEN.fetch_add(1, Ordering::Relaxed);
             if let Some(k) = self.procs_keep.take() {
@@ -4647,13 +5226,23 @@ fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
         // the light goes over the glass edge, so that it always shows
         // (rims on the control center and its widgets; the menus and lists have none)
         // a held tile's rim swells with it
+        // (only with the white rims on; off, the glass bends harder at the corners instead)
+        // (the thick look: the tiles' rims are drawn with their glass, and here only while one swells)
+        let thick = thick_glass();
+        if !CC_RIMS.load(Ordering::Relaxed) && !thick {
+            continue;
+        }
         let k = CC_BULGE.lock().ok().and_then(|g| g.iter().find(|(q, _)| q == r).map(|(_, k)| *k)).unwrap_or(1.0);
         if (k - 1.0).abs() > 0.0005 {
             let prev = p.push_scale(k, r.cx(), r.cy());
-            p.stroke_rounded_lit(r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+            if thick {
+                thick_rim(p, *r, *rad);
+            } else {
+                lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+            }
             p.pop_local(prev);
-        } else {
-            p.stroke_rounded_lit(r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+        } else if !thick {
+            lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
         }
     }
 }
@@ -4662,19 +5251,32 @@ fn draw_rims(p: &mut Painter, lay: &Lay, rims: &[(Rect, RimPic)], a: f32) {
 /// those two corners, fading out toward the middle.
 // (iOS 27: the light runs a little further round, and a faint line of it stays along the whole edge)
 const LIT: [(f32, Color); 6] = [
-    (0.00, Color::rgba(1.0, 1.0, 1.0, 0.88)),
-    (0.14, Color::rgba(1.0, 1.0, 1.0, 0.46)),
-    (0.34, Color::rgba(1.0, 1.0, 1.0, 0.13)),
-    (0.66, Color::rgba(1.0, 1.0, 1.0, 0.13)),
-    (0.86, Color::rgba(1.0, 1.0, 1.0, 0.42)),
-    (1.00, Color::rgba(1.0, 1.0, 1.0, 0.80)),
+    (0.00, Color::rgba(1.0, 1.0, 1.0, 0.54)),
+    (0.14, Color::rgba(1.0, 1.0, 1.0, 0.27)),
+    (0.34, Color::rgba(1.0, 1.0, 1.0, 0.07)),
+    (0.66, Color::rgba(1.0, 1.0, 1.0, 0.07)),
+    (0.86, Color::rgba(1.0, 1.0, 1.0, 0.25)),
+    (1.00, Color::rgba(1.0, 1.0, 1.0, 0.48)),
 ];
 
 fn rim(p: &Painter, r: Rect, rad: f32) {
     if NO_RIMS {
         return;
     }
-    p.stroke_rounded_lit(r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+    lit_edge(p, r.inset(0.5), (rad - 0.5).max(0.0), 1.5, &LIT);
+}
+
+/// A glass edge's light: from the pointer (the setting), else at the top left and the bottom right corners.
+fn lit_edge(p: &Painter, r: Rect, rad: f32, w: f32, stops: &[(f32, Color)]) {
+    match crate::gfx::pointer().filter(|_| crate::glasscap::light_follow()) {
+        Some((lx, ly)) => {
+            // (bright on the side facing the light, its reflection on the far side fainter, as in Apple's glass)
+            let s: Vec<(f32, Color)> =
+                stops.iter().map(|(t, c)| (*t, if *t > 0.5 { c.alpha(1.0 - 0.9 * (t - 0.5)) } else { *c })).collect();
+            p.stroke_rounded_lit_from(r, rad, w, &s, lx, ly)
+        }
+        None => p.stroke_rounded_lit_corners(r, rad, w, stops),
+    }
 }
 
 /// The color of the words and icons: dark over something light, white over something dark.
@@ -4702,10 +5304,10 @@ fn bglass(lay: &mut Lay, r: Rect, rad: f32) {
 fn drop_geom(pn: Panel, capr: Rect, win_w: f32) -> (f32, f32, f32) {
     let (x, w, top) = match pn {
         Panel::Menu(i) => (capr.x + 8.0, if i == 0 { 478.0 } else { MENU_W }, PANEL_TOP),
-        Panel::Wifi | Panel::Bluetooth => (capr.x + 8.0, 300.0, PANEL_TOP),
-        Panel::About => (capr.x + 8.0, 360.0, PANEL_TOP),
-        Panel::Battery => (capr.x + 8.0, 310.0, PANEL_TOP),
-        Panel::Tray | Panel::TrayMenu | Panel::Cpu | Panel::Ram => (capr.x + 8.0, 290.0, PANEL_TOP),
+        Panel::Wifi | Panel::Bluetooth => (capr.x + 8.0, 372.0, PANEL_TOP),
+        Panel::About => (capr.x + 8.0, 420.0, PANEL_TOP),
+        Panel::Battery => (capr.x + 8.0, 372.0, PANEL_TOP),
+        Panel::Tray | Panel::TrayMenu | Panel::Cpu | Panel::Ram => (capr.x + 8.0, 340.0, PANEL_TOP),
         Panel::Ctl(_) => (win_w - 18.0 - 290.0, 290.0, CC_TOP),
         _ => (capr.x + 8.0, MENU_W, PANEL_TOP),
     };
@@ -4817,10 +5419,10 @@ fn menu_row(
 fn item_h(m: &It) -> f32 {
     if m.sep {
         SEP_H
-    } else if m.style == 3 || m.style == 5 || m.style == 6 {
-        40.0
-    } else if m.style == 1 {
-        ROW_H + 6.0
+    } else if m.style == 3 || m.style == 5 || m.style == 6 || m.style == 9 {
+        48.0
+    } else if m.style == 1 || m.style == 7 {
+        ROW_H + 8.0
     } else {
         ROW_H
     }
@@ -4860,16 +5462,16 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             );
         }
         3 | 5 => {
-            let (cx, cy) = (x + 33.0, r.cy());
+            let (cx, cy) = (x + 35.0, r.cy());
             let here = m.check == Some(true);
             // (the one in use: a white circle with a blue symbol, so it stands out)
-            p.fill_circle(cx, cy, 15.0, if here { Color::white(0.97) } else { Color::white(0.16) });
+            p.fill_circle(cx, cy, 17.0, if here { Color::white(0.97) } else { Color::white(0.16) });
             p.icon_keep(
                 if m.style == 5 { Icon::Bluetooth } else { Icon::Wifi },
-                Rect::centered(cx, cy, 17.0, 17.0),
+                Rect::centered(cx, cy, 19.0, 19.0),
                 if here { BLUE } else { Color::white(0.97) },
             );
-            p.text(&m.label, Rect::new(x + 58.0, r.y - 4.0, r.w - 58.0 - 40.0, r.h + 8.0), &st.item);
+            p.text(&m.label, Rect::new(x + 64.0, r.y - 4.0, r.w - 64.0 - 40.0, r.h + 8.0), &st.item);
             if m.hint == "lock" {
                 p.icon(Icon::Lock, Rect::centered(r.right() - 20.0, cy, 15.0, 15.0), Color::white(0.62));
             }
@@ -4890,6 +5492,30 @@ fn styled_row(p: &mut Painter, st: &RowSt, x: f32, r: Rect, m: &It, on: bool, li
             let w = if n == 0 { 0.0 } else { p.measure(&dots, &st.item).0 };
             let cx = (f.x + 12.0 + w + 1.0).min(f.right() - 10.0);
             p.fill_rounded(Rect::new(cx, f.cy() - 8.0, 1.6, 16.0), 0.8, BLUE);
+        }
+        7 => {
+            // a title with its value at the right (the battery and its charge)
+            p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0), &bold);
+            p.text(
+                &m.hint,
+                Rect::new(r.x, r.y - 4.0, r.w - 12.0, r.h + 8.0),
+                &TextStyle::new(FONT, Color::white(0.80)).medium().right(),
+            );
+        }
+        8 => {
+            // a line of information
+            p.text(
+                &m.label,
+                Rect::new(tx, r.y - 4.0, r.w - 30.0, r.h + 8.0),
+                &TextStyle::new(FONT * 0.94, Color::white(0.78)).medium(),
+            );
+        }
+        9 => {
+            // the energy mode: a round grey icon with a battery in it
+            let (cx, cy) = (x + 35.0, r.cy());
+            p.fill_circle(cx, cy, 17.0, Color::white(0.16));
+            crate::gfx::icons::battery(p, Rect::centered(cx, cy, 20.0, 10.0), 0.3, false, Color::white(0.92));
+            p.text(&m.label, Rect::new(x + 64.0, r.y - 4.0, r.w - 74.0, r.h + 8.0), &st.item);
         }
         _ => {
             p.text(&m.label, Rect::new(tx, r.y - 4.0, r.w - 50.0, r.h + 8.0), &bold);
@@ -4921,9 +5547,27 @@ fn dropdown(
         h += item_h(m);
     }
     let panel = Rect::new(x, top, w, h);
-    p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
-    p.fill_rounded(panel, MENU_R, Color::rgba(0.0, 0.0, 0.0, card_a()));
-    rim(p, panel, MENU_R);
+    if clear_glass() {
+        // (the clear look: clear liquid glass, a light dark tint so the words read, more over something light)
+        p.fill_rounded(panel, MENU_R, Color::black(0.12 + 0.22 * cc_light()));
+        glass_skin_bare(p, panel, MENU_R);
+    } else {
+        p.fill_rounded(panel.inset(-1.5), MENU_R + 1.5, Color::rgba(0.0, 0.0, 0.0, 0.16));
+        // (macOS 27 in dark mode: a dark, fairly solid frosted glass)
+        p.fill_rounded(panel, MENU_R, Color::rgba(0.09, 0.09, 0.10, 0.55));
+        // (the thick look's rim on the frosted lists too)
+        if thick_glass() {
+            thick_rim(p, panel, MENU_R);
+        }
+        rim(p, panel, MENU_R);
+    }
+    // (Apple's interactive light: a soft glow under the pointer across the menu, brighter while it is pressed)
+    if let Some((lx, ly)) = crate::gfx::pointer() {
+        if lx > panel.x && lx < panel.right() && ly > panel.y && ly < panel.bottom() {
+            let k = if PRESS_DOWN.load(Ordering::Relaxed) { 0.26 } else { 0.12 };
+            p.glow_rounded(panel, MENU_R, lx, ly, 150.0, &[(0.0, Color::white(k)), (1.0, Color::white(0.0))]);
+        }
+    }
     let st = row_styles();
     let mut y = top + PANEL_PAD;
     let mut rows = Vec::new();
@@ -4943,7 +5587,7 @@ fn dropdown(
         }
         let r = Rect::new(x + 6.0, y, w - 12.0, item_h(m));
         y += r.h;
-        menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::rgba(0.03, 0.39, 0.85, 1.0), 8.0);
+        menu_row(p, &st, x, r, m, k, hot == Some(Hit::Row(k)), armed, Color::rgba(0.03, 0.39, 0.85, 1.0), 10.0);
         if !m.dim {
             rows.push((r, k));
         }
@@ -5023,6 +5667,9 @@ fn menu_list(
     } else {
         let out = dropdown(p, x, top, w, items, hot, armed);
         glass(lay, out.0, MENU_R);
+        if clear_glass() {
+            lay.menus.push((out.0, MENU_R));
+        }
         out
     }
 }
@@ -5182,7 +5829,12 @@ fn draw_ctl(
     let subst = TextStyle::new(14.5, Color::white(0.55)).medium();
     let own = own_hit(c);
     let hov = !edit && hot.is_some() && (hot == Some(Hit::Tile(i)) || hot == own);
-    let rad = (r.w.min(r.h) * 0.5).min(40.0);
+    // (Sound and Display as wide cards: Apple's gentler corners, not a capsule)
+    let rad = if matches!(c, Ctl::Sound | Ctl::Display) && sz != Sz::L {
+        (r.h * 0.35).clamp(14.0, 28.0)
+    } else {
+        (r.w.min(r.h) * 0.5).min(40.0)
+    };
     // Liquid Glass: a held button swells and wobbles back when let go; a dragged slider swells a little
     let press = CC_PRESS.lock().ok().and_then(|g| *g);
     let drag = matches!((c, CC_DRAG.load(Ordering::Relaxed)), (Ctl::Sound, 1) | (Ctl::Display, 2));
@@ -5192,9 +5844,9 @@ fn draw_ctl(
         if !held {
             1.0
         } else if drag {
-            1.04
+            1.06
         } else {
-            1.07
+            1.13
         },
     );
     let jprev = if (jk - 1.0).abs() > 0.0005 {
@@ -5206,6 +5858,19 @@ fn draw_ctl(
         None
     };
     tile(p, lay, r, rad, hov);
+    // (Apple's interactive light on a tile under the pointer)
+    if hov {
+        if let Some((lx, ly)) = crate::gfx::pointer() {
+            p.glow_rounded(
+                r,
+                rad,
+                lx.clamp(r.x, r.right()),
+                ly.clamp(r.y, r.bottom()),
+                r.w.max(r.h) * 0.9,
+                &[(0.0, Color::white(0.14)), (1.0, Color::white(0.0))],
+            );
+        }
+    }
     // iOS 27: the symbols and words come in one row after another as the panel opens (the glass comes with the panel)
     {
         let e_in = f32::from_bits(FOCUS_T.load(Ordering::Relaxed));
@@ -5213,9 +5878,33 @@ fn draw_ctl(
         let t = ((e_in - 0.07 * row) / 0.55).clamp(0.0, 1.0);
         p.alpha *= t * t * (3.0 - 2.0 * t);
     }
-    if jk > 1.0 {
+    if jk > 1.0 || held {
         // and it glows while it is held
-        p.fill_rounded(r, rad, Color::white(((jk - 1.0) / 0.07).min(1.0) * 0.10));
+        let jl = crate::glasscap::jelly();
+        let k = if jl > 0.05 {
+            ((jk - 1.0) / (0.13 * jl)).min(1.0)
+        } else if held {
+            1.0
+        } else {
+            0.0
+        };
+        // (light from where it is pressed, spreading out over the glass)
+        match crate::gfx::pointer() {
+            Some((lx, ly)) => p.glow_rounded(
+                r,
+                rad,
+                lx.clamp(r.x, r.right()),
+                ly.clamp(r.y, r.bottom()),
+                r.w.max(r.h) * 1.15,
+                &[
+                    (0.0, Color::white(0.62 * k)),
+                    (0.35, Color::white(0.34 * k)),
+                    (0.75, Color::white(0.10 * k)),
+                    (1.0, Color::white(0.0)),
+                ],
+            ),
+            None => p.fill_rounded(r, rad, Color::white(k * 0.10)),
+        }
     }
     lay.hits.push((r, Hit::Tile(i)));
     match c {
@@ -5233,6 +5922,7 @@ fn draw_ctl(
                 let track = Rect::new(r.x + left, r.y + 45.0, r.w - left - right, 8.0);
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = crate::modules::widgets::GLASS_GREY;
+                crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
                 crate::modules::widgets::glass_slider(
                     p,
                     track,
@@ -5258,6 +5948,7 @@ fn draw_ctl(
                 let track = Rect::new(r.x + 54.0, r.cy() - 4.0, r.w - 54.0 - 24.0, 8.0);
                 // Apple's Liquid Glass slider: the knob lifts into a glass lens while it is dragged
                 let fill = crate::modules::widgets::GLASS_GREY;
+                crate::modules::widgets::knob_show(cc_show(h, hov || hot == Some(h) || drag));
                 crate::modules::widgets::glass_slider(
                     p,
                     track,
@@ -5522,7 +6213,7 @@ fn month_grid(p: &mut Painter, r: Rect, n: &Now) {
         let slot = first + day - 1;
         let cell = Rect::new(r.x + (slot % 7) as f32 * cw, r.y + (slot / 7 + 1) as f32 * ch, cw, ch);
         if day == n.d {
-            p.fill_circle(cell.cx(), cell.cy(), cw.min(ch) * 0.46, Color::rgba(1.0, 0.23, 0.19, 1.0));
+            p.fill_circle(cell.cx(), cell.cy(), cw.min(ch) * 0.46, Color::white(0.30));
         }
         p.text(&day.to_string(), cell, &num);
     }
@@ -5547,7 +6238,7 @@ fn analog(p: &mut Painter, cx: f32, cy: f32, rad: f32, n: &Now) {
     let tau = std::f32::consts::TAU;
     hand(p, (h + m / 60.0) / 12.0 * tau, 47.0, 0.0, 5.2, white);
     hand(p, (m + s / 60.0) / 60.0 * tau, 70.0, 0.0, 4.0, white);
-    let orange = Color::rgba(1.0, 0.62, 0.04, 1.0);
+    let orange = MONO;
     hand(p, s / 60.0 * tau, 78.0, 18.0, 2.0, orange);
     p.fill_circle(cx, cy, 4.2 * k, orange);
 }
@@ -5558,7 +6249,7 @@ fn calendar_day(p: &mut Painter, r: Rect, n: &Now) {
     p.text(
         DAYS[n.dow as usize],
         Rect::new(r.x + 19.3, r.y + 6.0, r.w - 30.0, 40.0),
-        &TextStyle::new(16.0, Color::rgba(1.0, 0.23, 0.19, 1.0)).semibold(),
+        &TextStyle::new(16.0, MONO).semibold(),
     );
     p.text(
         &n.d.to_string(),
@@ -5661,13 +6352,26 @@ fn draw_wid(
 ) {
     let white = Color::white(0.97);
     let sub = Color::white(0.55);
-    let red = Color::rgba(1.0, 0.23, 0.19, 1.0);
-    let orange = Color::rgba(1.0, 0.62, 0.04, 1.0);
-    let green = Color::rgba(0.20, 0.78, 0.35, 1.0);
+    // (monochrome: every accent in white)
+    let red = MONO;
+    let orange = MONO;
+    let green = MONO;
     bglass(lay, r, 36.0);
     lay.rims.push((r, 36.0));
     p.fill_rounded(r, 36.0, Color::rgba(0.0, 0.0, 0.0, card_a()));
-    p.fill_rounded(Rect::new(r.x, r.y, r.w, r.h * 0.5), 36.0, Color::white(0.04));
+    // (a smooth light toward the top, with no step halfway down)
+    if let Some(g) = p.path(|b| b.smooth_rounded_rect(r, 36.0)) {
+        p.fill_geometry_vgrad(
+            &g,
+            r.y,
+            r.bottom(),
+            &[(0.0, Color::white(0.05)), (0.55, Color::white(0.012)), (1.0, Color::white(0.0))],
+        );
+    }
+    // (the thick look's rim on the notification center's widgets)
+    if thick_glass() && !swollen(r) {
+        thick_rim(p, r, 36.0);
+    }
     match w {
         Wid::Calendar => match sz {
             Sz::S => calendar_day(p, r, n),
@@ -5726,7 +6430,7 @@ fn draw_wid(
         }
         Wid::Processor => {
             let v = CPU_PCT.load(Ordering::Relaxed);
-            gauge_card(p, r, sz, "PROCESSOR", BLUE, v as f32 / 100.0, &format!("{v}%"), &[String::from("In use")]);
+            gauge_card(p, r, sz, "PROCESSOR", MONO, v as f32 / 100.0, &format!("{v}%"), &[String::from("In use")]);
         }
         Wid::Memory => {
             let v = RAM_PCT.load(Ordering::Relaxed);
@@ -5735,16 +6439,7 @@ fn draw_wid(
                 lines.push(format!("{} of {}", crate::procs::mem_text(ram_sum.0), crate::procs::mem_text(ram_sum.1)));
             }
             lines.push(String::from("In use"));
-            gauge_card(
-                p,
-                r,
-                sz,
-                "MEMORY",
-                Color::rgba(0.69, 0.32, 0.87, 1.0),
-                v as f32 / 100.0,
-                &format!("{v}%"),
-                &lines,
-            );
+            gauge_card(p, r, sz, "MEMORY", MONO, v as f32 / 100.0, &format!("{v}%"), &lines);
         }
         Wid::Playing => {
             let (mt, ma, playing) = MEDIA.lock().map(|m| m.clone()).unwrap_or_default();
@@ -5884,7 +6579,7 @@ fn draw_wid(
             } else {
                 (ssid, String::from("Wi-Fi \u{b7} Connected"))
             };
-            text_card(p, r, sz, "NETWORK", BLUE, &big, &[line]);
+            text_card(p, r, sz, "NETWORK", MONO, &big, &[line]);
         }
     }
     if edit {

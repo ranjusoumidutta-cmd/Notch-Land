@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use crate::util::app_dir;
 
 pub fn get(key: &str) -> Option<String> {
+    get_raw(key).map(first_of)
+}
+
+/// The value as written (several keys may be in it, separated by commas).
+fn get_raw(key: &str) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         if !v.trim().is_empty() {
             return Some(v.trim().to_string());
@@ -27,10 +32,30 @@ pub fn get(key: &str) -> Option<String> {
     None
 }
 
+/// Where Cloudflare Workers AI's account ID and API token are kept (Settings, Gemini).
+pub const CF_ACCOUNT_VAR: &str = "CLOUDFLARE_ACCOUNT_ID";
+pub const CF_TOKEN_VAR: &str = "CLOUDFLARE_API_TOKEN";
+/// Where the OpenRouter key is kept.
+pub const OR_KEY_VAR: &str = "OPENROUTER_API_KEY";
+/// The first of several keys written as "key1, key2" (an API key itself never holds a comma or a space).
+fn first_of(v: String) -> String {
+    v.split(|c: char| c == ',' || c.is_whitespace()).find(|s| !s.is_empty()).unwrap_or("").to_string()
+}
+
+/// Every key saved under `key` ("key1, key2" gives both), the app's own .env first.
+pub fn get_saved_all(key: &str) -> Vec<String> {
+    read_key(&app_dir().join(".env"), key)
+        .or_else(|| get_raw(key))
+        .map(|v| {
+            v.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(str::to_string).collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Like `get`, but the key saved from the settings screen (in
 /// `%APPDATA%\\DynamicNotch\\.env`) wins over any other `.env` file.
 pub fn get_saved_first(key: &str) -> Option<String> {
-    read_key(&app_dir().join(".env"), key).or_else(|| get(key))
+    read_key(&app_dir().join(".env"), key).map(first_of).or_else(|| get(key))
 }
 
 /// Save `key=value` in `%APPDATA%\\DynamicNotch\\.env`, keeping the other lines.

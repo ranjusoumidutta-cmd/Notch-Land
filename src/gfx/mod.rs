@@ -581,6 +581,21 @@ pub struct Painter<'a> {
     pub smooth: bool,
 }
 
+thread_local! {
+    /// Where the pointer is, in the coordinates of the window drawing now (it says so as it starts drawing).
+    static POINTER: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The window drawing now says where the pointer is (its own coordinates), or None.
+pub fn set_pointer(p: Option<(f32, f32)>) {
+    POINTER.with(|c| c.set(p));
+}
+
+/// Where the pointer is for the window drawing now.
+pub fn pointer() -> Option<(f32, f32)> {
+    POINTER.with(|c| c.get())
+}
+
 impl<'a> Painter<'a> {
     pub fn new(dc: ID2D1DeviceContext, gfx: &'a Gfx, res: &'a mut Res, scale: f32, ox: f32, oy: f32) -> Self {
         let base = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: ox, M32: oy };
@@ -763,12 +778,37 @@ impl<'a> Painter<'a> {
         if stops.len() < 2 || y1 - y0 < 0.5 {
             return;
         }
-        let mut buf = [D2D1_GRADIENT_STOP::default(); 8];
+        let mut buf = [D2D1_GRADIENT_STOP::default(); 24];
         let n = stops.len().min(buf.len());
         for (slot, (pos, c)) in buf.iter_mut().zip(stops) {
             *slot = D2D1_GRADIENT_STOP { position: *pos, color: d2c(c.alpha(self.alpha)) };
         }
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, y0), endPoint: v2(0.0, y1) };
+        unsafe {
+            let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &buf[..n],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
+            self.dc.FillGeometry(g, &brush, None);
+        }
+    }
+
+    /// A shape filled with a horizontal gradient from `x0` to `x1`; `stops` are (position 0..1, color).
+    pub fn fill_geometry_hgrad(&self, g: &ID2D1Geometry, x0: f32, x1: f32, stops: &[(f32, Color)]) {
+        if stops.len() < 2 || x1 - x0 < 0.5 {
+            return;
+        }
+        let mut buf = [D2D1_GRADIENT_STOP::default(); 8];
+        let n = stops.len().min(buf.len());
+        for (slot, (pos, c)) in buf.iter_mut().zip(stops) {
+            *slot = D2D1_GRADIENT_STOP { position: *pos, color: d2c(c.alpha(self.alpha)) };
+        }
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(x0, 0.0), endPoint: v2(x1, 0.0) };
         unsafe {
             let Ok(coll) = ID2D1RenderTarget::CreateGradientStopCollection(
                 &self.dc,
@@ -2729,6 +2769,31 @@ impl<'a> Painter<'a> {
     /// A rounded outline of `width` lit along the diagonal from the top left to the bottom right corner of `r`:
     /// `stops` are (position 0..1 along that diagonal, color). The outline is built once per size and cached.
     pub fn stroke_rounded_lit(&self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
+        self.stroke_rounded_lit_dir(r, radius, width, stops, false, None);
+    }
+
+    /// The same light, coming from the point (`lx`, `ly`) (Apple's Liquid Glass: the highlight moves with the light):
+    /// `stops` 0 is the side facing it, 1 the far side.
+    pub fn stroke_rounded_lit_from(&self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)], lx: f32, ly: f32) {
+        self.stroke_rounded_lit_dir(r, radius, width, stops, true, Some((lx, ly)));
+    }
+
+    /// The same light, laid so that it is brightest at the top left and the bottom right corners and darkest at the
+    /// other two (whatever the shape's size): `stops` 0 is the top left corner, 0.5 the top right and bottom left, 1 the
+    /// bottom right.
+    pub fn stroke_rounded_lit_corners(&self, r: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
+        self.stroke_rounded_lit_dir(r, radius, width, stops, true, None);
+    }
+
+    fn stroke_rounded_lit_dir(
+        &self,
+        r: Rect,
+        radius: f32,
+        width: f32,
+        stops: &[(f32, Color)],
+        corners: bool,
+        from: Option<(f32, f32)>,
+    ) {
         if self.alpha <= 0.001 || r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
             return;
         }
@@ -2740,7 +2805,25 @@ impl<'a> Painter<'a> {
         for (slot, (pos, c)) in buf.iter_mut().zip(stops) {
             *slot = D2D1_GRADIENT_STOP { position: *pos, color: d2c(c.alpha(self.alpha)) };
         }
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(0.0, 0.0), endPoint: v2(r.w, r.h) };
+        // (corners: across the other diagonal, so the top right and bottom left corners are both half way)
+        let end = if corners {
+            let k = 2.0 * r.w * r.h / (r.w * r.w + r.h * r.h).max(0.01);
+            v2(r.h * k, r.w * k)
+        } else {
+            v2(r.w, r.h)
+        };
+        // (from a point: along the line from it through the middle, across the whole shape)
+        let (start, end) = match from {
+            Some((lx, ly)) if ((lx - r.cx()).powi(2) + (ly - r.cy()).powi(2)) > 1.0 => {
+                let (dx, dy) = (r.cx() - lx, r.cy() - ly);
+                let l = (dx * dx + dy * dy).sqrt();
+                let (ux, uy) = (dx / l, dy / l);
+                let half = (ux.abs() * r.w + uy.abs() * r.h) * 0.5;
+                (v2(r.w * 0.5 - ux * half, r.h * 0.5 - uy * half), v2(r.w * 0.5 + ux * half, r.h * 0.5 + uy * half))
+            }
+            _ => (v2(0.0, 0.0), end),
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: start, endPoint: end };
         let frame = self.res.frame;
         let mut cache = self.res.realizations.borrow_mut();
         if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {

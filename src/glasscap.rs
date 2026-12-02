@@ -48,10 +48,12 @@ use windows::UI::Composition::{Compositor, ICompositionSurface};
 use windows_numerics::Vector2;
 
 /// The picture is this many times smaller than the screen (each way).
-pub const DOWN: f32 = 3.0;
+pub const DOWN: f32 = 2.0;
 /// The light blur on the picture (in its small pixels), so it matches the soft glass and shows no stair-steps.
-const BLUR: f32 = 1.2;
+// (3.6 screen pixels, whatever the resolution)
+const BLUR: f32 = 3.6 / DOWN;
 /// The Siri orb is Apple's clear glass: hardly blurred at all, only bent.
+#[allow(dead_code)]
 const ORB_BLUR: f32 = 0.6;
 /// The band at the rim that bends is at most this share of the piece's shorter side (its width is a setting).
 const BAND_SHARE: f32 = 0.5;
@@ -59,6 +61,7 @@ const BAND_SHARE: f32 = 0.5;
 /// the edge has room to stretch out before it is gone.
 const STRETCH_SHARE: f32 = 0.5;
 /// How much farther blue reaches than red (green halfway), for the faint rainbow at the rim.
+#[allow(dead_code)]
 const SPLIT: f32 = 0.06;
 /// How much stronger the rim bends than the settings' strength alone gives (the picture behind the glass is pulled
 /// harder toward the edge).
@@ -80,17 +83,23 @@ struct Piece {
     /// buttons (the top to the right, the bottom to the left, the sides inward).
     style: u8,
     maps: Option<Maps>,
+    /// How far in it is (0 - 1): the refraction grows in with it (materialize).
+    op: f32,
 }
 
 /// Made once for a shape (in small pixels): the picture under it with a margin, where each pixel takes its colour
 /// from, and how much of the bent picture shows.
 struct Maps {
     key: [i32; 6],
+    /// When it was made (a resizing piece keeps its shape for a moment before it is made again).
+    made: Instant,
     size: (f32, f32),
     crop: ID2D1Bitmap1,
     crop_img: ID2D1Image,
     /// How much the picture under it is blurred (its small pixels).
     blur: f32,
+    /// How much richer its colours are made after the blur (1.3; 1.8 with the light blur).
+    sat: f32,
     disp: ID2D1Image,
     mask: ID2D1Image,
     /// How much of the strong blur shows, top to bottom (all of it where the piece does not fade).
@@ -105,6 +114,8 @@ struct Gpu {
     swapchain: IDXGISwapChain1,
     dc: ID2D1DeviceContext,
     blur: ID2D1Effect,
+    /// The saturation boost after the blur (set for each piece).
+    sat: ID2D1Effect,
     /// The results' blur fading down: a light blur of the same picture, and the strong blur faded by a top-to-bottom
     /// mask before it is laid over the light one (a piece that does not fade has a full mask: only the strong one).
     blur_light: ID2D1Effect,
@@ -112,6 +123,20 @@ struct Gpu {
     /// One displacement per colour (red, green, blue), each reaching a little farther: the rainbow at the rim.
     bends: [ID2D1Effect; 3],
     fade: ID2D1Effect,
+    /// Lighter mode's way through: the bent picture (all three bends, or the first alone) into the frost, and the frost's
+    /// soft mask (full detail, or half), and which way is set up now.
+    frosted: ID2D1Effect,
+    fscale: ID2D1Effect,
+    sum_img: ID2D1Image,
+    bend0_img: ID2D1Image,
+    frost_hi: ID2D1Image,
+    frost_lo: ID2D1Image,
+    lite: Cell<bool>,
+    /// The frost where the screen behind has detail: the sharp picture against the blurred one (both ways), its
+    /// brightness as a white mask (set for each piece: none for glass without the clear look).
+    hp_a: ID2D1Effect,
+    hp_b: ID2D1Effect,
+    lum: ID2D1Effect,
     out: ID2D1Image,
     origin: (i32, i32),
     /// The live picture's buffer as Direct2D draws into it (made once: buffer 0 is always the one to draw into).
@@ -121,6 +146,11 @@ struct Gpu {
     shot: RefCell<Option<(usize, ID2D1Bitmap1)>>,
     /// The piece the effects were last set up for (its maps), so one piece on screen is not set up every frame.
     last: Cell<usize>,
+    /// The picture of the screen without the widgets, for their own glass while they are in the picture; whether they
+    /// are; and when they left it (the still picture is let go a moment later).
+    still: RefCell<Option<ID2D1Bitmap1>>,
+    widgets_in: Cell<bool>,
+    out_at: Cell<Option<Instant>>,
 }
 
 #[derive(Default)]
@@ -137,7 +167,9 @@ static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
-    f(g.get_or_insert_with(Shared::default))
+    let s = g.get_or_insert_with(Shared::default);
+    apply_pending(s);
+    f(s)
 }
 
 thread_local! {
@@ -166,7 +198,9 @@ static LUMA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x
 
 /// Look at how bright the screen is behind this window's glass (the launcher asks for its results and card).
 pub fn set_probe(hwnd: isize) {
-    PROBE_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    if PROBE_HWND.swap(hwnd, std::sync::atomic::Ordering::Relaxed) != hwnd {
+        LUMA.store(0xBF80_0000, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// How bright the screen is behind the looked-at glass (0 black - 1 white), once it has been looked at.
@@ -202,6 +236,263 @@ fn glass_pull() -> f32 {
     f32::from_bits(GLASS_PULL.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// How much harder the Control Center's glass bends at its corners (0 as usual; more while its white rims are off, to
+/// make up for them).
+static CORNER_EXTRA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets how much harder the Control Center's glass bends at its corners (the shapes are made again when it changes).
+pub fn set_corner_extra(v: f32) {
+    let v = if v.is_finite() { v.clamp(0.0, 3.0) } else { 0.0 };
+    CORNER_EXTRA.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn corner_extra() -> f32 {
+    f32::from_bits(CORNER_EXTRA.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The live glass bends the way real glass does: how far a ray is shifted at each depth of the rim (Snell's law, the
+/// table from the Glass settings), and a counter that moves when it changes (the shapes are made again).
+static SNELL: Mutex<Option<[f32; 65]>> = Mutex::new(None);
+static SNELL_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Settings -> Glass: the glass's index of refraction, its edge thickness and roundness (Snell's law).
+pub fn set_snell(ior: f32, thick: f32, round: f32) {
+    let ok = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+    let lut = crate::refract::snell_lut(ok(ior, 1.05, 2.4, 1.5), ok(thick, 0.3, 4.0, 1.0), ok(round, 2.0, 6.0, 2.0));
+    let mut g = SNELL.lock().unwrap_or_else(|p| p.into_inner());
+    if g.as_ref() != Some(&lut) {
+        *g = Some(lut);
+        SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How much the Control Center's glass blurs (screen pixels; the clear look blurs more gently).
+static CC_BLUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4100_0000); // 8.0
+
+/// Sets how much the Control Center's glass blurs (its shapes are made again when it changes).
+pub fn set_cc_blur(px: f32) {
+    let px = if px.is_finite() { px.clamp(1.0, 20.0) } else { 8.0 };
+    if CC_BLUR.swap(px.to_bits(), std::sync::atomic::Ordering::Relaxed) != px.to_bits() {
+        SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The clear look's refraction (Wacos's): an 18 px band that squeezes what is behind it hard toward the edge, no turn.
+static CLEAR_BEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// How much the clear look's corners spread what is behind them along the rim (the best match to the screenshot).
+const CLEAR_SPREAD: f32 = 0.0;
+
+/// The clear look's bend: Snell's law through a squircle bevel (glass 1.5) comes out as about (1 - depth)^3.5.
+const CLEAR_EXP: f32 = 3.5;
+
+/// The clear look's pull right at the rim, as a share of its strip (the Wacos recording: 28 px over 30 px).
+const CLEAR_RIM: f32 = 0.93;
+
+/// The clear look's band at most (screen pixels): a fifth of a Control Center button.
+static CLEAR_BAND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x41BB_3333); // 23.4
+
+/// Sets the clear look's widest band (screen pixels; the shapes are made again when it changes).
+pub fn set_clear_band(px: f32) {
+    let px = if px.is_finite() { px.clamp(4.0, 80.0) } else { 23.4 };
+    if CLEAR_BAND.swap(px.to_bits(), std::sync::atomic::Ordering::Relaxed) != px.to_bits() {
+        SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Turns the clear look's refraction on or off (the shapes are made again when it changes).
+pub fn set_clear_bend(on: bool) {
+    if CLEAR_BEND.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Thick glass: the clear look's bend grows with the piece's size, like thicker glass (Apple's way).
+static THICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns the thick look on or off (the shapes are made again when it changes).
+pub fn set_thick_glass(on: bool) {
+    if THICK.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        SNELL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Lighter mode: what moves behind the glass is redrawn about 60 times a second, one bend instead of three (no colour
+/// fringe), and the frost worked out at half the detail.
+static LITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// A picture was left undrawn: the catch-up redraw waits a little longer, so it only draws when no new picture follows.
+static TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns lighter mode on or off.
+pub fn set_lite(on: bool) {
+    if LITE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn snell_gen() -> i32 {
+    (SNELL_GEN.load(std::sync::atomic::Ordering::Relaxed) % 256) as i32
+}
+
+/// A colour matrix that makes colours `s` times as saturated (as Direct2D wants it: 20 numbers, as bytes).
+#[allow(dead_code)]
+fn sat_bytes(s: f32) -> Vec<u8> {
+    let (lr, lg, lb) = (0.2126f32, 0.7152f32, 0.0722f32);
+    let mx: [f32; 20] = [
+        lr * (1.0 - s) + s,
+        lr * (1.0 - s),
+        lr * (1.0 - s),
+        0.0,
+        lg * (1.0 - s),
+        lg * (1.0 - s) + s,
+        lg * (1.0 - s),
+        0.0,
+        lb * (1.0 - s),
+        lb * (1.0 - s),
+        lb * (1.0 - s) + s,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    mx.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Settings: how much the launcher's bottom edge stretches what leaves (0 = it refracts like the other edges, 1 = full)
+/// and how much colour fringe (rainbow) the live glass has at its edges (0 = none, 1 = strong).
+static STRETCH_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0
+static FRINGE_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3EB3_3333); // 0.35
+
+/// Settings -> the launcher's bottom stretch (0 - 1) and the live glass's colour fringe (0 - 1).
+pub fn set_stretch_fringe(stretch: f32, fringe: f32) {
+    let ok = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
+    STRETCH_K.store(ok(stretch, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    FRINGE_K.store(ok(fringe, 0.35).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bottom stretch in twentieths (it is part of the shape's key, so a change makes the shapes again).
+fn stretch_q() -> i32 {
+    (f32::from_bits(STRETCH_K.load(std::sync::atomic::Ordering::Relaxed)) * 20.0).round() as i32
+}
+
+/// How far apart the three colours bend (0.08 at the strongest setting).
+fn split() -> f32 {
+    0.08 * f32::from_bits(FRINGE_K.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Settings (Apple's Liquid Glass): how much the live glass blurs (x the usual), the tint's hue (degrees) and strength (0 =
+/// clear glass), whether the refraction grows in as glass appears, how much glass swells when pressed (the jelly), and whether
+/// the highlights take their light from the pointer.
+static BLUR_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0
+static TINT_HUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x4352_0000); // 210
+static TINT_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static JELLY_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0
+static MATERIALIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static LIGHT_FOLLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Settings -> the Liquid Glass settings (see the statics above).
+pub fn set_liquid(blur_k: f32, tint_hue: f32, tint: f32, jelly: f32, follow: bool, materialize: bool) {
+    let ok = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+    use std::sync::atomic::Ordering::Relaxed;
+    BLUR_K.store(ok(blur_k, 0.25, 1.5, 1.0).to_bits(), Relaxed);
+    TINT_HUE.store(ok(tint_hue, 0.0, 360.0, 210.0).to_bits(), Relaxed);
+    TINT_K.store(ok(tint, 0.0, 1.0, 0.0).to_bits(), Relaxed);
+    JELLY_K.store(ok(jelly, 0.0, 2.0, 1.0).to_bits(), Relaxed);
+    LIGHT_FOLLOW.store(follow, Relaxed);
+    MATERIALIZE.store(materialize, Relaxed);
+}
+
+/// How much glass swells when it is pressed (1 = as designed, 0 = not at all).
+pub fn jelly() -> f32 {
+    f32::from_bits(JELLY_K.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The highlights on the glass take their light from the pointer.
+pub fn light_follow() -> bool {
+    LIGHT_FOLLOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn blur_k() -> f32 {
+    f32::from_bits(BLUR_K.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How much of the refraction shows for a piece that is `op` of the way in (materialize: it grows in as the glass appears).
+fn mat_factor(op: f32) -> f32 {
+    if MATERIALIZE.load(std::sync::atomic::Ordering::Relaxed) {
+        op.clamp(0.0, 1.0).powf(0.6)
+    } else {
+        1.0
+    }
+}
+
+/// The colour matrix after the blur: colours `s` times as saturated, then tinted (Apple's tinted glass: the tint takes its
+/// brightness from what is behind the glass, so it stays alive), as Direct2D wants it (20 numbers, as bytes).
+/// The clear look's frost at its fullest (where the screen behind is busy), and how softly it fades (small pixels).
+const FROST: f32 = 0.085;
+const FROST_SOFT: f32 = 8.0;
+/// How much detail is only grain (a plain wallpaper's, a video's): below it, no frost at all.
+const FROST_FLOOR: f32 = 0.10;
+
+/// Whether a piece gets the frost: the clear look's glass (the Control Center, the dock, the widgets, the pop-ups).
+fn frost_on(style: u8) -> bool {
+    matches!(style & 15, 8 | 9) && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The colour matrix turning the detail (|sharp - blurred|) into a white mask: strong enough that a little detail
+/// already gives full frost; none at all for glass without the frost.
+fn frost_bytes(on: bool) -> Vec<u8> {
+    let g = if on { 7.0 / 3.0 } else { 0.0 };
+    let mut mx = [0f32; 20];
+    for row in 0..3 {
+        for col in 0..4 {
+            mx[row * 4 + col] = g;
+        }
+    }
+    // (grain is not detail: a little is taken off before anything shows)
+    if on {
+        for col in 0..4 {
+            mx[16 + col] = -FROST_FLOOR;
+        }
+    }
+    mx.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn look_bytes(s: f32) -> Vec<u8> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (lr, lg, lb) = (0.2126f32, 0.7152f32, 0.0722f32);
+    let k = f32::from_bits(TINT_K.load(Relaxed)).clamp(0.0, 1.0);
+    let hue = f32::from_bits(TINT_HUE.load(Relaxed));
+    // the tint (a vivid colour of that hue) and how much brighter it must be to keep the brightness behind it
+    let h6 = (hue.rem_euclid(360.0)) / 60.0;
+    let x = 1.0 - (h6 % 2.0 - 1.0).abs();
+    let (r1, g1, b1) = match h6 as i32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    let (tr, tg, tb) = (0.15 + 0.85 * r1, 0.15 + 0.85 * g1, 0.15 + 0.85 * b1);
+    let gain = 1.0 / (lr * tr + lg * tg + lb * tb).max(0.35);
+    let sat = |row: f32, col_is_row: bool| row * (1.0 - s) + if col_is_row { s } else { 0.0 };
+    let t = [tr * gain, tg * gain, tb * gain];
+    let l = [lr, lg, lb];
+    let mut mx = [0f32; 20];
+    for (i, li) in l.iter().enumerate() {
+        for c in 0..3 {
+            mx[i * 4 + c] = (1.0 - k) * sat(*li, i == c) + k * li * t[c];
+        }
+    }
+    mx[15] = 1.0;
+    mx.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
 /// Sets the launcher's own blur (from the settings).
 pub fn set_launcher_blur(v: f32) {
     LAUNCHER_BLUR.store(v.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -229,21 +520,75 @@ pub fn register(root: usize, hwnd: HWND) {
 /// A piece of glass changed (moved, grew, shrank, came or went) since the live picture was last made.
 static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// When the last picture of the screen came in (ms on `clock_ms`, 0 = never), so a catch-up redraw that a new picture
+/// has already made is skipped.
+static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The catch-up redraw is wanted (and the wake-up for its thread).
+static WAKE: Mutex<bool> = Mutex::new(false);
+static WAKE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+fn clock_ms() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
 /// Called once the pieces have been placed for a frame: when one of them changed, the live picture is made again from the
 /// last picture of the screen (no new one comes while the screen stands still), so no piece keeps showing the picture of
-/// where it was a moment ago.
+/// where it was a moment ago. The redraw runs on its own thread, so the windows' own animations never wait for it.
 pub fn flush() {
     if !DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) || !running() {
         return;
     }
-    let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(s) = g.as_mut() else { return };
-    let Shared { gpu, pieces } = s;
-    let Some(gpu) = gpu.as_ref() else { return };
-    let _ = draw(gpu, pieces, None);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("glass-redraw".into()).spawn(glass_redraw);
+    });
+    let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+    *w = true;
+    WAKE_CV.notify_one();
 }
 
-pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8) {
+/// A shape was kept while it resized: draw again soon, so the exact one follows.
+static REDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn glass_redraw() {
+    loop {
+        {
+            let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+            while !*w && !REDO.load(std::sync::atomic::Ordering::Relaxed) {
+                w = match WAKE_CV.wait_timeout(w, std::time::Duration::from_millis(50)) {
+                    Ok(r) => r.0,
+                    Err(p) => p.into_inner().0,
+                };
+            }
+            *w = false;
+        }
+        REDO.store(false, std::sync::atomic::Ordering::Relaxed);
+        let asked = clock_ms();
+        // (the changes of several windows in the same moment make one redraw; a picture left undrawn waits a little
+        // longer, so it is only drawn if no newer one comes)
+        let tail = TAIL.swap(false, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(if tail { 20 } else { 4 }));
+        // a new picture of the screen came in after the change: it has drawn the pieces where they are now
+        if LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed) >= asked {
+            continue;
+        }
+        let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+        let s = g.get_or_insert_with(Shared::default);
+        apply_pending(s);
+        let Shared { gpu, pieces } = s;
+        let Some(gpu) = gpu.as_ref() else { continue };
+        let _ = draw(gpu, pieces, None);
+    }
+}
+
+/// A window with glass moved (a widget being dragged): the glass is drawn again where it is now.
+pub fn moved() {
+    DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    flush();
+}
+
+pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8, op: f32) {
     DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
     let Some(hwnd) = ROOTS.with(|r| r.borrow().get(&root).copied()) else {
         return;
@@ -251,17 +596,36 @@ pub fn place(root: usize, idx: usize, shape: Option<[f32; 6]>, style: u8) {
     if shape.is_some() {
         hide_from_capture(HWND(hwnd as *mut _));
     }
-    with(|s| match shape {
-        Some(sh) => {
-            let p = s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None });
-            p.hwnd = hwnd;
-            p.style = style;
-            p.shape = sh;
+    // (only noted: the drawing thread may hold the lock for a while, and the windows must never wait for it)
+    let mut q = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+    match q.iter_mut().find(|e| e.0 == root && e.1 == idx) {
+        Some(e) => *e = (root, idx, hwnd, shape, style, op),
+        None => q.push((root, idx, hwnd, shape, style, op)),
+    }
+}
+
+/// Pieces moved, made or taken away since the drawing thread last looked: (root, piece, window, shape, style). The app's
+/// windows only note their changes here, so they never wait while the glass is being drawn.
+type Pend = (usize, usize, isize, Option<[f32; 6]>, u8, f32);
+static PENDING: Mutex<Vec<Pend>> = Mutex::new(Vec::new());
+
+/// Takes the noted changes into the pieces (with the drawing lock held).
+fn apply_pending(s: &mut Shared) {
+    let list = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|p| p.into_inner()));
+    for (root, idx, hwnd, shape, style, op) in list {
+        match shape {
+            Some(sh) => {
+                let p = s.pieces.entry((root, idx)).or_insert(Piece { hwnd, shape: sh, style, maps: None, op });
+                p.op = op;
+                p.hwnd = hwnd;
+                p.style = style;
+                p.shape = sh;
+            }
+            None => {
+                s.pieces.remove(&(root, idx));
+            }
         }
-        None => {
-            s.pieces.remove(&(root, idx));
-        }
-    });
+    }
 }
 
 /// A window that is made (or shows glass) while the capture runs is left out of the live picture at once, not at the
@@ -436,6 +800,11 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
+        // (the new pictures also say which parts of the screen changed, so glass with nothing new behind it is left as it is)
+        DIRTY_OK.store(
+            session.SetDirtyRegionMode(windows::Graphics::Capture::GraphicsCaptureDirtyRegionMode::ReportOnly).is_ok(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let small =
             (((m.right - m.left) as f32 / DOWN).ceil().max(1.0), ((m.bottom - m.top) as f32 / DOWN).ceil().max(1.0));
         let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -478,6 +847,97 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
         mixed.SetInput(0, &output(&blur_light)?, true);
         mixed.SetInput(1, &output(&blur_fade)?, true);
         let blurred = output(&mixed)?;
+
+        // the frost where the screen behind has detail: |sharp - blurred| (arithmetic composite both ways, clamped,
+        // added), its brightness as a white mask (colour matrix), blurred a lot so it fades in and out smoothly, at
+        // the frost's strength; laid over the bent picture before the shape's mask
+        let hp_a = dc.CreateEffect(&CLSID_D2D1ArithmeticComposite)?;
+        let hp_b = dc.CreateEffect(&CLSID_D2D1ArithmeticComposite)?;
+        for (e, c) in [(&hp_a, [0.0f32, 1.0, -1.0, 0.0]), (&hp_b, [0.0f32, -1.0, 1.0, 0.0])] {
+            let bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+            e.SetValue(0, D2D1_PROPERTY_TYPE_VECTOR4, &bytes)?;
+            e.SetValue(1, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
+            e.SetInput(1, &blurred, true);
+        }
+        let hp = dc.CreateEffect(&CLSID_D2D1Composite)?;
+        hp.SetInputCount(2)?;
+        set_enum(&hp, 0, 9)?;
+        hp.SetInput(0, &output(&hp_a)?, true);
+        hp.SetInput(1, &output(&hp_b)?, true);
+        let lum = dc.CreateEffect(&CLSID_D2D1ColorMatrix)?;
+        lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(false))?;
+        set_enum(&lum, 1, 1)?;
+        lum.SetValue(2, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_le_bytes())?;
+        lum.SetInput(0, &output(&hp)?, true);
+        let dblur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+        set_f32(&dblur, 0, FROST_SOFT)?;
+        set_enum(&dblur, 1, 0)?;
+        set_enum(&dblur, 2, 1)?;
+        dblur.SetInput(0, &output(&lum)?, true);
+        let fscale = dc.CreateEffect(&CLSID_D2D1ColorMatrix)?;
+        {
+            let mut mx = [0f32; 20];
+            for i in 0..4 {
+                mx[i * 4 + i] = FROST;
+            }
+            let bytes: Vec<u8> = mx.iter().flat_map(|v| v.to_le_bytes()).collect();
+            fscale.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &bytes)?;
+        }
+        set_enum(&fscale, 1, 1)?;
+        fscale.SetInput(0, &output(&dblur)?, true);
+        // (lighter mode: the frost's soft mask at half the detail, then brought back to size)
+        let half: Vec<u8> = [0.5f32, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fdown = dc.CreateEffect(&CLSID_D2D1Scale)?;
+        fdown.SetValue(0, D2D1_PROPERTY_TYPE_VECTOR2, &half)?;
+        set_enum(&fdown, 2, 3)?;
+        set_enum(&fdown, 3, 1)?;
+        fdown.SetInput(0, &output(&lum)?, true);
+        let dblur_lo = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+        set_f32(&dblur_lo, 0, FROST_SOFT * 0.5)?;
+        set_enum(&dblur_lo, 1, 0)?;
+        set_enum(&dblur_lo, 2, 1)?;
+        dblur_lo.SetInput(0, &output(&fdown)?, true);
+        let two: Vec<u8> = [2.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fup = dc.CreateEffect(&CLSID_D2D1Scale)?;
+        fup.SetValue(0, D2D1_PROPERTY_TYPE_VECTOR2, &two)?;
+        set_enum(&fup, 2, 1)?;
+        set_enum(&fup, 3, 1)?;
+        fup.SetInput(0, &output(&dblur_lo)?, true);
+        let (frost_hi, frost_lo) = (output(&dblur)?, output(&fup)?);
+        let frost_img = output(&fscale)?;
+
+        // Apple's Liquid Glass: the blurred picture is made richer in colour (saturation x1.3) before it is bent
+        let sat = dc.CreateEffect(&CLSID_D2D1ColorMatrix)?;
+        {
+            let (s, lr, lg, lb) = (1.3f32, 0.2126f32, 0.7152f32, 0.0722f32);
+            let mx: [f32; 20] = [
+                lr * (1.0 - s) + s,
+                lr * (1.0 - s),
+                lr * (1.0 - s),
+                0.0,
+                lg * (1.0 - s),
+                lg * (1.0 - s) + s,
+                lg * (1.0 - s),
+                0.0,
+                lb * (1.0 - s),
+                lb * (1.0 - s),
+                lb * (1.0 - s) + s,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            let bytes: Vec<u8> = mx.iter().flat_map(|v| v.to_le_bytes()).collect();
+            sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &bytes)?;
+        }
+        set_enum(&sat, 1, 2)?;
+        sat.SetInput(0, &blurred, true);
+        let blurred = output(&sat)?;
         let sum = dc.CreateEffect(&CLSID_D2D1Composite)?;
         sum.SetInputCount(3)?;
         set_enum(&sum, 0, 9)?;
@@ -500,8 +960,14 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
             bends.push(b);
         }
         let bends: [ID2D1Effect; 3] = bends.try_into().map_err(|_| fail())?;
+        // (lighter mode: the first bend alone, all three colours together)
+        let (sum_img, bend0_img) = (output(&sum)?, output(&bends[0])?);
         let fade = dc.CreateEffect(&CLSID_D2D1AlphaMask)?;
-        fade.SetInput(0, &output(&sum)?, true);
+        let frosted = dc.CreateEffect(&CLSID_D2D1Composite)?;
+        frosted.SetInputCount(2)?;
+        frosted.SetInput(0, &output(&sum)?, true);
+        frosted.SetInput(1, &frost_img, true);
+        fade.SetInput(0, &output(&frosted)?, true);
         let out = output(&fade)?;
         // an empty first frame, so nothing old shows before the first capture
         let buf: IDXGISurface = swapchain.GetBuffer(0)?;
@@ -524,15 +990,29 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
                 swapchain,
                 dc,
                 blur,
+                sat: sat.clone(),
                 blur_light,
                 blur_fade,
                 bends,
                 fade,
+                frosted,
+                fscale,
+                sum_img,
+                bend0_img,
+                frost_hi,
+                frost_lo,
+                lite: Cell::new(false),
+                hp_a,
+                hp_b,
+                lum,
                 out,
                 origin: (m.left, m.top),
                 target,
                 shot: RefCell::new(None),
                 last: Cell::new(0),
+                still: RefCell::new(None),
+                widgets_in: Cell::new(false),
+                out_at: Cell::new(None),
             })
         });
         let began = (|| -> Result<()> {
@@ -558,14 +1038,74 @@ fn start(c: &Compositor) -> Result<ICompositionSurface> {
     }
 }
 
+/// Windows reports which parts of the screen changed in each new picture (Windows 11 24H2 and later).
+static DIRTY_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The parts of the screen the glass was last drawn from (full pixels of the picture: left, top, right, bottom).
+static AREAS: Mutex<Vec<(f32, f32, f32, f32)>> = Mutex::new(Vec::new());
+
+/// Nothing behind any piece of glass changed in this picture, so drawing it again would come out exactly the same.
+/// Anything unsure (no report, an empty report, no glass drawn yet) counts as changed.
+fn nothing_behind(frame: &Direct3D11CaptureFrame) -> bool {
+    if !DIRTY_OK.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(list) = frame.DirtyRegions() else { return false };
+    let n = list.Size().unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let areas = AREAS.lock().unwrap_or_else(|p| p.into_inner());
+    if areas.is_empty() {
+        return false;
+    }
+    for i in 0..n {
+        let Ok(d) = list.GetAt(i) else { return false };
+        // (a few pixels to spare all round)
+        let (l, t) = (d.X as f32 - 4.0, d.Y as f32 - 4.0);
+        let (r, b) = ((d.X + d.Width) as f32 + 4.0, (d.Y + d.Height) as f32 + 4.0);
+        if areas.iter().any(|a| l < a.2 && r > a.0 && t < a.3 && b > a.1) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A new frame (on Windows' capture thread): the picture under each piece of glass, bent, into the live picture.
 fn on_frame() {
     let mut g = SHARED.lock().unwrap_or_else(|p| p.into_inner());
     let Some(s) = g.as_mut() else { return };
+    // (glass that changed since it was last drawn is always drawn again)
+    let changed = !PENDING.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        || DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+        || REDO.load(std::sync::atomic::Ordering::Relaxed);
+    apply_pending(s);
     let Shared { gpu, pieces } = s;
     let Some(gpu) = gpu.as_ref() else { return };
     let Ok(frame) = gpu.pool.TryGetNextFrame() else { return };
-    let _ = draw(gpu, pieces, Some(&frame));
+    // (nothing new behind the glass: it stays as it is; the picture is kept for the next redraw)
+    if !changed && nothing_behind(&frame) {
+        keep_frame(gpu, &frame);
+        let _ = frame.Close();
+        return;
+    }
+    // (with many pieces of glass, such as the Control Center open, a new picture of the screen is used at most 40 times a
+    // second: what is behind them rarely changes that fast, and drawing every piece for each picture kept the graphics
+    // card busy while the launcher, the notch or the dock moved; glass that moves is still drawn at once)
+    let since = clock_ms().saturating_sub(LAST_FRAME.load(std::sync::atomic::Ordering::Relaxed));
+    let busy = pieces.len() > 8 && since < 25;
+    // (lighter mode: what moves behind the glass is redrawn about 60 times a second, not at the screen's full rate)
+    let capped = LITE.load(std::sync::atomic::Ordering::Relaxed) && !changed && since < 12;
+    if busy || capped {
+        // (the picture is kept, and drawn a moment later if no newer one comes, so the glass never lags behind)
+        keep_frame(gpu, &frame);
+        TAIL.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut w = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+        *w = true;
+        WAKE_CV.notify_one();
+    } else {
+        let _ = draw(gpu, pieces, Some(&frame));
+        LAST_FRAME.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
     let _ = frame.Close();
 }
 
@@ -588,8 +1128,12 @@ const BTN_BLUR: i32 = 6;
 /// The size a shape's maps are made for (small pixels, and the strength in 50ths), so a growing piece only makes
 /// new ones each time it grows by a whole small pixel.
 fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
+    // (the Glass edge setting: off = only what is under the glass, stretched out to its edges; on = Apple's way, what lies
+    // just past the edge, drawn in)
     let out = i32::from(OUTWARD.load(std::sync::atomic::Ordering::Relaxed));
-    let fade = 16 * i32::from(style >> 4);
+    let fade = 16 * i32::from((style >> 4) & 3);
+    // (0x40: the bottom edge stretches what leaves; 0x80: a light blur with a big saturation boost)
+    let flags = (if style & 0x40 != 0 { 1 << 21 } else { 0 }) + (if style & 0x80 != 0 { 1 << 22 } else { 0 });
     let style = style & 15;
     [
         (sh[2] / DOWN).round() as i32,
@@ -598,16 +1142,29 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
         (sh[5] * 50.0).round() as i32,
         // 0 / 1 the usual way (inside / Apple's), 2 Control Center, 3 the orb, 4 / 5 the launcher's own blur;
         // above that, 16 / 32 the results fading down (gently / to a light blur)
-        fade + match style {
-            2 | 3 => i32::from(style),
-            4 => 4 + out,
-            // a button's lens: its own blur, bent inside the edge
-            6 => 6,
-            _ => out,
-        },
+        flags
+            + (if flags & (1 << 21) != 0 { stretch_q() << 23 } else { 0 })
+            + 4096 * (snell_gen() % 256)
+            + fade
+            + match style {
+                // (the Control Center: and how much harder its corners bend, in tenths)
+                // (with the setting off it refracts only what is under it, like the rest)
+                2 if out == 0 => 0,
+                2 => 2 + if flags & (1 << 22) != 0 { 64 * ((corner_extra() * 10.0).round() as i32).min(63) } else { 0 },
+                3 => 3,
+                4 => 4 + out,
+                // a button's lens: its own blur, bent inside the edge
+                6 => 6,
+                // the launcher's own blur, bent like the Control Center (its results and Siri's card)
+                7 if out == 0 => 4,
+                7 => 7,
+                // the Control Center's frosted glass (8: only what is under it; 9: Apple's way)
+                8 => 8 + out,
+                _ => out,
+            },
         // how much the launcher's own blur blurs (in hundredths)
         // (and, above that, the glass's rim width and bend depth: a change makes the maps again)
-        (if style == 4 {
+        (if style == 4 || style == 7 {
             (launcher_blur() * 100.0).round() as i32
         } else if style == 6 {
             BTN_BLUR
@@ -618,7 +1175,161 @@ fn map_key(sh: &[f32; 6], style: u8) -> [i32; 6] {
     ]
 }
 
+/// The glass holds still (Ctrl+Alt+G is taking a picture of the screen with it).
+static SHOT_PAUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ctrl+Alt+G: a picture of the whole screen with Notch-Land's glass in it, saved to the Pictures folder (its windows are
+/// normally left out of screen pictures, so the glass never sees itself). The glass holds still while it is taken, and the
+/// windows are let back into screen pictures for that moment only. Returns where it was saved.
+pub fn glass_shot() -> Option<std::path::PathBuf> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::UI::WindowsAndMessaging::WINDOW_DISPLAY_AFFINITY;
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<(isize, u32)>);
+        let mut aff = 0u32;
+        if GetWindowDisplayAffinity(h, &mut aff).is_ok() && aff != WDA_NONE.0 {
+            v.push((h.0 as isize, aff));
+        }
+        BOOL(1)
+    }
+    SHOT_PAUSE.store(true, Relaxed);
+    let mut hidden: Vec<(isize, u32)> = Vec::new();
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&mut hidden as *mut _ as isize));
+        for &(h, _) in &hidden {
+            let _ = SetWindowDisplayAffinity(HWND(h as *mut _), WDA_NONE);
+        }
+        // (a moment for the screen to show them)
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    }
+    let pic = unsafe { screen_bgra() };
+    unsafe {
+        for &(h, aff) in &hidden {
+            let _ = SetWindowDisplayAffinity(HWND(h as *mut _), WINDOW_DISPLAY_AFFINITY(aff));
+        }
+    }
+    SHOT_PAUSE.store(false, Relaxed);
+    REDO.store(true, Relaxed);
+    let (w, h, px) = pic?;
+    let dir = std::env::var_os("USERPROFILE")
+        .map(|p| std::path::PathBuf::from(p).join("Pictures"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = dir.join(format!("Dynamic Notch glass {secs}.png"));
+    unsafe { crate::snip::png_write(w, h, &px, &path).ok()? };
+    crate::log!("glass picture saved: {}", path.display());
+    Some(path)
+}
+
+/// The whole screen (every monitor) as BGRA pixels.
+unsafe fn screen_bgra() -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+    let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let screen = GetDC(None);
+    if screen.is_invalid() {
+        return None;
+    }
+    let hdc = CreateCompatibleDC(Some(screen));
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut out = None;
+    if let Ok(bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        if !bits.is_null() {
+            let old = SelectObject(hdc, HGDIOBJ(bmp.0));
+            if BitBlt(hdc, 0, 0, w, h, Some(screen), x, y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)).is_ok() {
+                let len = w as usize * h as usize * 4;
+                let mut px = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
+                // (a screen copy has no alpha)
+                for q in px.chunks_exact_mut(4) {
+                    q[3] = 255;
+                }
+                out = Some((w as u32, h as u32, px));
+            }
+            SelectObject(hdc, old);
+        }
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+    }
+    let _ = DeleteDC(hdc);
+    ReleaseDC(None, screen);
+    out
+}
+
+/// The menu bar has a panel or a pop-up open: the desktop widgets are let into the screen's picture, so its glass shows
+/// them (their own glass keeps a picture taken just before, so it never sees itself).
+static SEE_WIDGETS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The menu bar's panels are open (true) or closed: the widgets come into the glass's picture of the screen, or leave it.
+pub fn see_widgets(on: bool) {
+    if SEE_WIDGETS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
+        REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether a window is one of the desktop widgets.
+fn is_widget(hwnd: isize) -> bool {
+    let mut name = [0u16; 40];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(HWND(hwnd as *mut _), &mut name) }.max(0)
+        as usize;
+    String::from_utf16_lossy(&name[..n]) == "DynamicNotch.Desk"
+}
+
+/// The desktop widgets out of the screen's picture (true) or in it.
+fn widget_affinity(exclude: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let class = windows::core::w!("DynamicNotch.Desk");
+    unsafe {
+        let mut h = FindWindowExW(None, None, class, windows::core::PCWSTR::null()).ok();
+        while let Some(w) = h {
+            let _ = SetWindowDisplayAffinity(w, if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+            h = FindWindowExW(None, Some(w), class, windows::core::PCWSTR::null()).ok();
+        }
+    }
+}
+
+/// Keeps the newest picture of the screen for the next redraw (without drawing).
+fn keep_frame(gpu: &Gpu, frame: &Direct3D11CaptureFrame) {
+    let Ok(surface) = frame.Surface() else { return };
+    let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else { return };
+    let Ok(shot) = (unsafe { access.GetInterface::<IDXGISurface>() }) else { return };
+    let id = shot.as_raw() as usize;
+    let mut kept = gpu.shot.borrow_mut();
+    if kept.as_ref().map_or(true, |k| k.0 != id) {
+        if let Ok(b) = unsafe {
+            gpu.dc.CreateBitmapFromDxgiSurface(&shot, Some(&props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)))
+        } {
+            *kept = Some((id, b));
+        }
+    }
+}
+
 fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&Direct3D11CaptureFrame>) -> Result<()> {
+    // (Ctrl+Alt+G is taking a picture: the glass holds still)
+    if SHOT_PAUSE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
     let dc = &gpu.dc;
     unsafe {
         let mut kept = gpu.shot.borrow_mut();
@@ -636,6 +1347,28 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             }
         }
         let Some((_, src)) = kept.as_ref() else { return Ok(()) };
+        // the menu bar's panels open: a picture without the widgets first (for their own glass), then they come in
+        let want = SEE_WIDGETS.load(std::sync::atomic::Ordering::Relaxed);
+        if want && !gpu.widgets_in.get() {
+            let size = src.GetPixelSize();
+            if let Ok(copy) = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_IGNORE, D2D1_BITMAP_OPTIONS_NONE)) {
+                if copy.CopyFromBitmap(None, src, None).is_ok() {
+                    *gpu.still.borrow_mut() = Some(copy);
+                    widget_affinity(false);
+                    gpu.widgets_in.set(true);
+                    gpu.out_at.set(None);
+                }
+            }
+        } else if !want && gpu.widgets_in.get() {
+            widget_affinity(true);
+            gpu.widgets_in.set(false);
+            gpu.out_at.set(Some(Instant::now()));
+        }
+        if !gpu.widgets_in.get() && gpu.out_at.get().is_some_and(|t| t.elapsed().as_millis() > 400) {
+            *gpu.still.borrow_mut() = None;
+            gpu.out_at.set(None);
+        }
+        let still: Option<ID2D1Bitmap1> = gpu.still.borrow().clone();
         let full = src.GetPixelSize();
         let (fw, fh) = (full.width as f32, full.height as f32);
         // the biggest piece of the looked-at window: the part of the screen it covers
@@ -643,9 +1376,12 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         let mut probe_from: Option<(f32, D2D_RECT_F)> = None;
         // where each window is (looked up once per window; there are only a few)
         let mut wins: Vec<(isize, Option<(i32, i32)>)> = Vec::with_capacity(4);
-        let mut jobs: Vec<(Vector2, usize)> = Vec::with_capacity(pieces.len());
+        let mut jobs: Vec<((usize, usize), Vector2, usize, [f32; 5])> = Vec::with_capacity(pieces.len());
         let mut began = false;
-        for p in pieces.values_mut() {
+        // (where each piece looks, for the next picture's check; and one edge brush per picture, not one per piece)
+        let mut areas: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(pieces.len());
+        let mut edge: Option<(usize, ID2D1BitmapBrush1)> = None;
+        for (pk, p) in pieces.iter_mut() {
             let at = match wins.iter().find(|w| w.0 == p.hwnd) {
                 Some(w) => w.1,
                 None => {
@@ -656,7 +1392,15 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             };
             let Some((wl, wt)) = at else { continue };
             let key = map_key(&p.shape, p.style);
-            if p.maps.as_ref().map_or(true, |m| m.key != key) {
+            // (while it resizes, the shape is kept for 45 ms before it is made again: only the size differs, and making it
+            // is costly; the exact shape follows a moment after it settles)
+            let recent = p.maps.as_ref().is_some_and(|m| {
+                m.key != key && m.key[3..] == key[3..] && m.made.elapsed() < std::time::Duration::from_millis(45)
+            });
+            if recent {
+                REDO.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !recent && p.maps.as_ref().map_or(true, |m| m.key != key) {
                 p.maps = None;
                 match build_maps(dc, key) {
                     Ok(m) => p.maps = Some(m),
@@ -681,6 +1425,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
             if s1.2 <= s1.0 || s1.3 <= s1.1 {
                 continue;
             }
+            areas.push(s1);
             let from = D2D_RECT_F { left: s1.0, top: s1.1, right: s1.2, bottom: s1.3 };
             let to = D2D_RECT_F {
                 left: (s1.0 - s0.0) / DOWN,
@@ -694,10 +1439,39 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
                 dc.BeginDraw();
                 began = true;
             }
+            // (a widget's own glass looks at the picture without the widgets)
+            let src: &ID2D1Bitmap1 = match &still {
+                Some(s) if is_widget(p.hwnd) => s,
+                _ => src,
+            };
             dc.SetTarget(&m.crop);
             dc.Clear(Some(&CLEAR));
+            // (past the screen's edge the edge's own pixels carry on: nothing empty is bent in or frosted)
+            if s1 != s0 {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                };
+                let sid = src.as_raw() as usize;
+                if edge.as_ref().map_or(true, |e| e.0 != sid) {
+                    edge = dc.CreateBitmapBrush(src, Some(&props), None).ok().map(|b| (sid, b));
+                }
+                if let Some((_, brush)) = edge.clone() {
+                    brush.SetTransform(&windows_numerics::Matrix3x2 {
+                        M11: 1.0 / DOWN,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: 1.0 / DOWN,
+                        M31: -s0.0 / DOWN,
+                        M32: -s0.1 / DOWN,
+                    });
+                    dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: m.size.0, bottom: m.size.1 }, &brush);
+                }
+            }
             dc.DrawBitmap(src, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&from), None);
-            jobs.push((Vector2 { X: x, Y: y }, m.crop.as_raw() as usize));
+            let frost = f32::from(u8::from(frost_on(p.style)));
+            jobs.push((*pk, Vector2 { X: x, Y: y }, m.crop.as_raw() as usize, [m.blur, m.sat, m.scale, p.op, frost]));
             if p.hwnd == probe_hwnd {
                 let area = (s1.2 - s1.0) * (s1.3 - s1.1);
                 if probe_from.map_or(true, |f| area > f.0) {
@@ -721,20 +1495,38 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         };
         dc.SetTarget(&gpu.target);
         dc.Clear(Some(&CLEAR));
+        jobs.sort_by_key(|j| j.0);
+        let lite = LITE.load(std::sync::atomic::Ordering::Relaxed);
+        if gpu.lite.get() != lite {
+            gpu.frosted.SetInput(0, if lite { &gpu.bend0_img } else { &gpu.sum_img }, true);
+            gpu.fscale.SetInput(0, if lite { &gpu.frost_lo } else { &gpu.frost_hi }, true);
+            gpu.lite.set(lite);
+        }
         let single = jobs.len() == 1;
-        for (at, id) in &jobs {
-            // the same single piece as last frame: the effects are already set up for it
+        for (_, at, id, nums) in &jobs {
+            let [m_blur, m_sat, m_scale, m_op, m_frost] = *nums;
+            let _ = gpu.lum.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &frost_bytes(m_frost > 0.5));
+            let _ = set_f32(&gpu.blur, 0, m_blur * blur_k());
+            // (the light blur under a fading piece is never stronger than the piece's own)
+            let _ = set_f32(&gpu.blur_light, 0, (m_blur * blur_k() * 0.35).min(BLUR));
+            let _ = gpu.sat.SetValue(0, D2D1_PROPERTY_TYPE_MATRIX_5X4, &look_bytes(m_sat));
+            let mk = mat_factor(m_op);
+            for (ch, b) in gpu.bends.iter().enumerate() {
+                // (lighter mode: the one bend takes the middle colour's strength)
+                let k = if lite && ch == 0 { 1.0 } else { ch as f32 };
+                let _ = set_f32(b, 0, m_scale * mk * (1.0 + split() * k));
+            } // the same single piece as last frame: the effects are already set up for it
             if !(single && gpu.last.get() == *id) {
                 let Some(m) = pieces.values().filter_map(|p| p.maps.as_ref()).find(|m| m.crop.as_raw() as usize == *id)
                 else {
                     continue;
                 };
-                let _ = set_f32(&gpu.blur, 0, m.blur);
                 gpu.blur.SetInput(0, &m.crop_img, true);
                 gpu.blur_light.SetInput(0, &m.crop_img, true);
+                gpu.hp_a.SetInput(0, &m.crop_img, true);
+                gpu.hp_b.SetInput(0, &m.crop_img, true);
                 gpu.blur_fade.SetInput(1, &m.grad, true);
-                for (ch, b) in gpu.bends.iter().enumerate() {
-                    let _ = set_f32(b, 0, m.scale * (1.0 + SPLIT * ch as f32));
+                for b in gpu.bends.iter() {
                     b.SetInput(1, &m.disp, true);
                 }
                 gpu.fade.SetInput(1, &m.mask, true);
@@ -745,6 +1537,7 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
         let drawn = dc.EndDraw(None, None);
         dc.SetTarget(None);
         drawn?;
+        *AREAS.lock().unwrap_or_else(|p| p.into_inner()) = areas;
         let _ = gpu.swapchain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         if let Some(small) = probed {
             read_probe(&small);
@@ -759,19 +1552,44 @@ fn draw(gpu: &Gpu, pieces: &mut HashMap<(usize, usize), Piece>, frame: Option<&D
 /// ever faster toward the edge, so what lies past the rim is squeezed into a thin sliver right at it.
 fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     // the results fading down (1 gently, 2 to a light blur), and the style under it
-    let fade = key[4] / 16;
+    let fade = (key[4] / 16) % 4;
+    let extra = ((key[4] / 64) % 64) as f32 / 10.0;
+    let bottom = (key[4] >> 21) & 1 == 1;
+    // (how much the bottom stretches: 0 = it refracts like the other edges)
+    let sk = ((key[4] >> 23) & 31) as f32 / 20.0;
+    let light = (key[4] >> 22) & 1 == 1;
     let k4 = key[4] % 16;
-    let f_end = if fade >= 2 { 0.12 } else { 0.55 };
+    let f_end = if fade >= 2 { 0.0 } else { 0.30 };
     // past the edge (Apple's way) or inside the glass
-    let way = if k4 == 0 || k4 == 4 { -1.0 } else { 1.0 };
+    let way = if k4 == 0 || k4 == 4 || k4 == 8 { -1.0 } else { 1.0 };
     // the launcher's own blur: the live picture covers the whole piece (its rim still bends as usual)
-    let cover = k4 >= 4;
+    // (the light glass brings the app's own blur with it, whatever the piece)
+    let cover = k4 >= 4 || light;
     // like Apple's Control Center buttons: the rim turns what it shows round (the top to the right, the bottom to
     // the left) and pulls in what lies past the sides. That is not the same in all four quarters, so it is worked out
     // for every pixel; the other ways are mirrored from one quarter.
-    let twist = k4 == 2;
+    let twist = k4 == 2 || k4 == 7 || k4 == 9;
+    // (the Control Center's frosted glass: a medium blur, and only a thin, gentle band at the edge bends)
+    let cc = k4 == 8 || k4 == 9;
+    // (the clear look: Wacos's refraction on the Control Center's glass)
+    // (the clear look: the launcher too, its own blur and bottom stretch kept)
+    let clear = (cc || k4 == 4 || k4 == 5 || k4 == 7) && CLEAR_BEND.load(std::sync::atomic::Ordering::Relaxed);
+    // (the clear look: what lies inside is squeezed in toward the edge, the bend following the glass's curve, so lines lean
+    // toward the nearest corner; no twist)
+    let way = if clear { -1.0 } else { way };
+    let twist = twist && !clear;
     // the Siri orb: a glass ball; the whole disc shows what is behind it upside down
     let orb = k4 == 3;
+    // (the rim's curve: Snell's law, from the Glass settings; the old rounded curve until they have been read)
+    let lut = *SNELL.lock().unwrap_or_else(|p| p.into_inner());
+    let bend = |k: f32| match &lut {
+        Some(l) => {
+            let x = k.clamp(0.0, 1.0) * 64.0;
+            let i = (x as usize).min(63);
+            l[i] + (l[i + 1] - l[i]) * (x - i as f32)
+        }
+        None => 0.5 * k * k + 0.5 * rim(k),
+    };
     // (a piece that fades down is not the same top and bottom)
     let mirror = false;
     let (w, h) = (key[0].max(1) as f32, key[1].max(1) as f32);
@@ -785,8 +1603,31 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     } else {
         ((w.min(h) * DOWN * STRETCH_SHARE).min(band_px * 1.5) / DOWN).max(1.0)
     };
+    // (the launcher: only a thin band at the edge bends, about 10 screen pixels, as in macOS 27)
+    let band = if bottom || cc { band.min(22.0 / DOWN).max(1.0) } else { band };
+    // (the clear look: an 18 px band, or a quarter of a small piece)
+    let band = if clear {
+        // (a fifth of the piece, at most a fifth of a Control Center button)
+        let cap = f32::from_bits(CLEAR_BAND.load(std::sync::atomic::Ordering::Relaxed)) / DOWN;
+        // (thick glass: the band grows with the piece's size, as thicker glass bends deeper: a small button (about
+        // 80 dips) keeps about the old band, a card about 1.4 times it, a big panel up to 1.9 times; a long thin piece
+        // counts as up to four times as long as it is tall)
+        let cap = if THICK.load(std::sync::atomic::Ordering::Relaxed) {
+            let (lo, hi) = (w.min(h), w.max(h));
+            let size = (lo * hi.min(4.0 * lo)).sqrt();
+            cap * (size / (cap * 2.667).max(1.0)).powf(0.6).clamp(0.55, 1.9)
+        } else {
+            cap
+        };
+        cap.min(w.min(h) * 0.40).max(1.0)
+    } else {
+        band
+    };
     // how much the inside bend stretches (1 = none); the rim then shows what lies (1 - 1/q) of the band inside
     let q = 1.0 + 3.0 * amt * (pull_k / 1.6);
+    let q = if bottom || cc { 1.0 + (q - 1.0) * 1.1 } else { q };
+    // (the clear look: squeezed hard toward the edge, so lines curve until they run along it)
+    let q = if clear { q.max(4.0).min(4.0) } else { q };
     let reach = if orb {
         (w.min(h) * 0.5 * 1.9).max(0.5)
     } else if way > 0.0 {
@@ -794,14 +1635,50 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
     } else {
         (band * (1.0 - 1.0 / q)).max(0.5)
     };
+    // (and gently: half the bend)
+    let reach = if bottom || cc { reach * 1.2 } else { reach };
+    // (the clear look: room for the squeeze and its turn)
+    // (the clear look: room for the squeeze, its lean and the corners' spread, so none of it is cut off)
+    let reach = if clear { band * 1.3 } else { reach };
+    // (the clear look: a plain squeeze, no turn)
     let shear_on = !orb && !twist;
     let gain = if shear_on { WARP_GAIN } else { 1.0 };
     // the range the displacements are stored in (a stronger bend and its turn reach farther than `reach`)
-    let rng = if shear_on { reach * gain * 1.35 } else { reach };
-    let margin = (rng * (1.0 + 2.0 * SPLIT) + 2.0).ceil();
+    let rng = if shear_on {
+        reach * gain * 1.35
+    } else if twist {
+        reach * (2.4 + 0.9 * extra)
+    } else {
+        reach
+    };
+    // (Apple's Liquid Glass blur by place, in screen pixels: menus, bars and the dock 10, the Control Center 12, the orb
+    // and the buttons 8, the launcher's own blur 8 to 15 along its slider)
+    let blur_px = if light {
+        2.0
+    } else if cc {
+        f32::from_bits(CC_BLUR.load(std::sync::atomic::Ordering::Relaxed))
+    } else if orb || k4 == 6 {
+        8.0
+    } else if cover {
+        // (the launcher's glass blurs strongly and smoothly, as in macOS 27)
+        let lb = ((key[5] % 10_000) as f32 / 100.0).clamp(0.0, 1.0);
+        if bottom {
+            14.0 + 10.0 * lb
+        } else {
+            8.0 + 7.0 * lb
+        }
+    } else if twist {
+        12.0
+    } else {
+        10.0
+    };
+    let blur_small = blur_px / DOWN;
+    // (the bottom edge's stretch: the inside way's band)
+    let sband = ((w.min(h) * DOWN * STRETCH_SHARE).min(band_px * 1.5) / DOWN).max(1.0);
+    let rng = if bottom { rng.max(sband) } else { rng };
+    let margin = (rng * (1.0 + 2.0 * 0.08) + 2.0).ceil();
     // a strong blur needs picture round the piece too, or its edges would fade
-    let margin =
-        if cover { margin.max((2.0 * (0.3 + 12.0 * (key[5] % 10_000) as f32 / 100.0) + 2.0).ceil()) } else { margin };
+    let margin = margin.max((4.5 * blur_small + 2.0).ceil());
     let (cw, ch) = ((w + 2.0 * margin).ceil() as u32, (h + 2.0 * margin).ceil() as u32);
     let n = (cw * ch * 4) as usize;
     // where each pixel looks, in full precision (an 8-bit map would show steps when the pull is strong)
@@ -835,10 +1712,25 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             // LENS_CURVE: inside the glass the bend follows the glass's curve like a lens: it points away from the middle
             // along an ellipse the shape of the piece, so the sides curve too (words and lines bow as they near the ends),
             // not only straight out from the nearest edge
-            let (nx, ny) = if way < 0.0 {
+            // (the clear look: straight in from the nearest edge, so it fans round the corners by itself)
+            let (nx, ny) = if way < 0.0 && !clear {
                 let (ex, ey) = (px / (hx * hx), py / (hy * hy));
                 let l = (ex * ex + ey * ey).sqrt().max(1e-6);
                 (ex / l, ey / l)
+            } else {
+                (nx, ny)
+            };
+            // (the clear look: the bend turns smoothly round each corner, round a curve at least 1.5 bands across, instead
+            // of flipping along the corner's diagonal)
+            let (nx, ny) = if clear {
+                let rr = rad.max(band * 1.5).min(hx.min(hy));
+                let (sx, sy) = ((px.abs() - hx + rr).max(0.0), (py.abs() - hy + rr).max(0.0));
+                let l = (sx * sx + sy * sy).sqrt();
+                if l > 1e-4 {
+                    (sx / l * px.signum(), sy / l * py.signum())
+                } else {
+                    (nx, ny)
+                }
             } else {
                 (nx, ny)
             };
@@ -847,14 +1739,22 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
             // half a quarter circle (the rim's rounding, steep at the edge), half a gentle curve (so the bend
             // starts softly well inside the band, like Apple's)
             let pull = if way > 0.0 {
-                reach * (0.5 * k * k + 0.5 * rim(k))
+                reach * bend(k)
             } else {
                 // inside the glass: what is shown at depth u (0 at the rim, 1 where the band ends) comes from
                 // band * (1 - 1/q + u^q / q) inside the rim. It always moves the same way as the screen (nothing
                 // folds over or mirrors), joins the flat middle smoothly, and stretches ever more toward the edge,
                 // so words moving down stretch out and hang on at the rim before they are gone.
                 let u = 1.0 - k;
-                band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
+                if clear {
+                    // (the clear look: Snell's law through a squircle bevel, about (1 - depth)^3.5, scaled to just short of
+                    // folding over, so it never creases; the pull is made 1.6 times stronger further on, hence / gain)
+                    // (the thick look: a gentler curve that reaches further in, as a rounder lens)
+                    let cexp = if THICK.load(std::sync::atomic::Ordering::Relaxed) { 2.8 } else { CLEAR_EXP };
+                    band * CLEAR_RIM * (1.0 - u).powf(cexp) / gain
+                } else {
+                    band * ((1.0 - 1.0 / q) + u.powf(q) / q - u)
+                }
             };
             let a = if orb || cover {
                 (0.5 - d).clamp(0.0, 1.0)
@@ -870,7 +1770,8 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 if cover {
                     (a, (strong * 255.0 + 0.5) as u8)
                 } else {
-                    (a.max((1.0 - strong) * (0.5 - d).clamp(0.0, 1.0)), 255)
+                    // (with Windows' blur too: the strong blur fades out toward the bottom, so the light one shows)
+                    (a.max((1.0 - strong) * (0.5 - d).clamp(0.0, 1.0)), (strong * 255.0 + 0.5) as u8)
                 }
             } else {
                 (a, 255)
@@ -884,9 +1785,12 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                 let m = 0.55 + 0.30 * u * u;
                 (-px * (1.0 + m), -py * (1.0 + m))
             } else if twist {
-                // along the rim (clockwise) at the top and bottom, straight out at the sides
-                let (ax, ay) = (nx.abs(), ny.abs());
-                (pull * (nx * ax + ny * ay), pull * (ny * ax - nx * ay))
+                // straight in from past the edge all the way round, and hardest at the corners (where the normal points
+                // out at 45 degrees), so what lies beyond a corner is drawn into it and stretched round the curve
+                let corner = 2.0 * nx.abs() * ny.abs();
+                // (the launcher's corners a little gentler than the Control Center's)
+                let boost = 1.0 + (if bottom { 0.75 } else { 1.25 + extra }) * corner;
+                (pull * nx * boost, pull * ny * boost)
             } else {
                 {
                     // stronger, and turned as well: the picture behind the rim moves away from the middle of each
@@ -894,23 +1798,63 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
                     // half of each side, up on the upper half), the turn fading to nothing at the middle of the edge
                     // (so it joins smoothly)
                     let pull = pull * gain;
-                    let shear = pull * WARP_SHEAR;
+                    // (the clear look: no turn, only the fold)
+                    let shear = if clear { 0.0 } else { pull * WARP_SHEAR };
                     let mid = {
-                        let t = (py.abs() / hy.max(1.0)).clamp(0.0, 1.0);
+                        // (the clear look: the full lean over the outer half of each edge)
+                        let t = (py.abs() / (if clear { hy * 0.5 } else { hy }).max(1.0)).clamp(0.0, 1.0);
                         t * t * (3.0 - 2.0 * t)
                     };
                     {
                         // (across the top and the bottom: the right half turns right, the left half turns left)
                         let midx = {
-                            let t = (px.abs() / hx.max(1.0)).clamp(0.0, 1.0);
+                            let t = (px.abs() / (if clear { hx * 0.5 } else { hx }).max(1.0)).clamp(0.0, 1.0);
                             t * t * (3.0 - 2.0 * t)
                         };
-                        (
+                        let (bx, by) = (
                             way * nx * pull - shear * rny.abs() * px.signum() * midx,
                             way * ny * pull - shear * rnx.abs() * py.signum() * mid,
-                        )
+                        );
+                        if clear {
+                            // (the clear look: on the corner curves what is behind also spreads away from the middle of the
+                            // corner, so a line running straight into a corner fans out along the rim instead of staying
+                            // straight; nothing changes on the straight edges)
+                            let cw = (2.0 * rnx.abs() * rny.abs() * 1.6).clamp(0.0, 1.0);
+                            let arc = cw * cw * (3.0 - 2.0 * cw);
+                            let (tx, ty) = (-rny, rnx);
+                            let mt = (px.signum() * tx + py.signum() * ty) * std::f32::consts::FRAC_1_SQRT_2;
+                            let s = CLEAR_SPREAD * pull * arc * mt * 2.0;
+                            (bx + s * tx, by + s * ty)
+                        } else {
+                            (bx, by)
+                        }
                     }
                 }
+            };
+            // the bottom edge (0x40): what is inside stretches toward the edge as it leaves, so the words and their mirror
+            // stretch and hang on before they part (the top and the sides keep Apple's way). The bottom left leans to the
+            // left and the bottom right to the right, less and less toward the middle; how much a pixel belongs to the
+            // bottom rather than a side is eased across the corner, so there is no seam
+            let (vx, vy, a8) = if bottom && !orb && py > 0.0 {
+                let side_t = (0.5 + (qy - qx) / (2.0 * sband.max(1.0))).clamp(0.0, 1.0);
+                let wb = side_t * side_t * (3.0 - 2.0 * side_t) * sk.clamp(0.0, 1.0);
+                if wb <= 0.0 {
+                    (vx, vy, a8)
+                } else {
+                    let ks = 1.0 - (-d / sband).clamp(0.0, 1.0);
+                    let u = 1.0 - ks;
+                    let sp = sband * ((1.0 - 1.0 / q) + u.powf(q) / q - u);
+                    let sa = if cover {
+                        (0.5 - d).clamp(0.0, 1.0)
+                    } else {
+                        ks * ks * (3.0 - 2.0 * ks) * (0.5 - d).clamp(0.0, 1.0)
+                    };
+                    let fan = -(px / hx.max(1.0)).clamp(-1.0, 1.0) * 0.6;
+                    let a2 = a8 as f32 / 255.0 * (1.0 - wb) + sa * wb;
+                    (vx * (1.0 - wb) + sp * fan * wb, vy * (1.0 - wb) - sp * wb, (a2 * 255.0 + 0.5) as u8)
+                }
+            } else {
+                (vx, vy, a8)
             };
             let copies = if mirror { 2 } else { 1 };
             for &(jj, fy) in [(j, 1.0), (ch - 1 - j, -1.0)].iter().take(copies) {
@@ -947,16 +1891,12 @@ fn build_maps(dc: &ID2D1DeviceContext, key: [i32; 6]) -> Result<Maps> {
         let crop = dc.CreateBitmap(size, None, 0, &props(D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_TARGET))?;
         Ok(Maps {
             key,
+            made: Instant::now(),
             size: (cw as f32, ch as f32),
             crop_img: crop.cast()?,
-            blur: if orb {
-                ORB_BLUR
-            } else if cover {
-                // from a light frost to as blurred as Windows' strongest (in small pixels)
-                0.3 + 12.0 * (key[5] % 10_000) as f32 / 100.0
-            } else {
-                BLUR
-            },
+            blur: blur_small,
+            // (the clear look: the rich colour of the recording)
+            sat: if light || clear { 1.8 } else { 1.3 },
             crop,
             disp: disp_b.cast()?,
             mask: mask_b.cast()?,
@@ -977,7 +1917,16 @@ fn rim(k: f32) -> f32 {
 
 /// Still wanted? (a window that shows has bent glass) It stops a second after it is not.
 unsafe extern "system" fn check(_h: HWND, _m: u32, _id: usize, _t: u32) {
-    let wanted = with(|s| s.pieces.values().any(|p| IsWindowVisible(HWND(p.hwnd as *mut _)).as_bool()));
+    let mut g = match SHARED.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        // (busy drawing: the glass is in use; look again next time)
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let s = g.get_or_insert_with(Shared::default);
+    apply_pending(s);
+    let wanted = s.pieces.values().any(|p| IsWindowVisible(HWND(p.hwnd as *mut _)).as_bool());
+    drop(g);
     if wanted {
         UNUSED.with(|u| u.set(None));
         // a window made since the start is left out of the picture too

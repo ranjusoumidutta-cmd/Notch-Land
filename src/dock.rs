@@ -542,6 +542,8 @@ impl Dock {
         let sc = self.scale;
         let dy = self.hide_t * (bar.h + self.foot() + 6.0);
         let op = self.cfg.opacity;
+        // (the clear look: the dock is live liquid glass like the Control Center's, its edge bending what is behind it)
+        let clear = crate::menubar::clear_glass() && self.cfg.glass;
         let dock_glass = (
             Rect::new(
                 bar.x * sc,
@@ -550,11 +552,18 @@ impl Dock {
                 (bar.h + if self.cfg.melt { radius } else { 0.0 }) * sc,
             ),
             radius * sc,
-            if self.hide_t > 0.98 || !self.cfg.glass { 0.0 } else { self.cfg.blur },
+            if self.hide_t > 0.98 || !self.cfg.glass {
+                0.0
+            } else if clear {
+                1.0
+            } else {
+                self.cfg.blur
+            },
         );
         // the bar is a piece of glass like the menus': Windows' live blur, bent at its edge by the graphics card
         self.host.set_backdrop_rounded(Rect::new(0.0, 0.0, 0.0, 0.0), 0.0, 0.0);
-        self.host.set_glass_bend(if crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
+        self.host.set_glass_styles(if clear { &[8u8][..] } else { &[][..] });
+        self.host.set_glass_bend(if clear || crate::host::dock_bend() { crate::host::bend_level() } else { 0.0 });
         self.host.set_glass(&[dock_glass]);
         let hover = if self.engage_to > 0.5 && self.hide_t < 0.3 && self.drag.is_none() {
             hit(&lay, &self.cells, bar, base, mag, self.mx_to, self.my)
@@ -578,7 +587,10 @@ impl Dock {
                 // liquid glass off: a plain solid bar
                 p.fill_rounded(bar, radius, Color::rgba(0.06, 0.06, 0.08, 0.94));
             }
-            if self.cfg.glass {
+            if clear {
+                // (the clear look: the live glass shows through, lifted a touch, with a hairline edge)
+                crate::menubar::glass_skin(&p, bar, radius);
+            } else if self.cfg.glass {
                 // cheap liquid glass: Windows' own blur behind, a black wash (the slider), a soft light along the
                 // top and a thin highlight just inside the edge (no screen copy, so it costs next to nothing)
                 let wash = ((op - 0.1) / 0.9).clamp(0.0, 1.0) * 0.9;
@@ -600,7 +612,7 @@ impl Dock {
             }
             // the white rim: thickness and brightness come from the settings
             let rw = self.cfg.rim_width;
-            if self.cfg.glass && rw > 0.05 && self.cfg.rim_bright > 0.005 {
+            if self.cfg.glass && !clear && rw > 0.05 && self.cfg.rim_bright > 0.005 {
                 if self.cfg.melt {
                     if let Some(g) = melt_ring(&p, bar, radius, ear, rw) {
                         p.fill_geometry(&g, Color::white(self.cfg.rim_bright));
@@ -643,6 +655,11 @@ impl Dock {
                     r = Rect::new(self.drag_x - s * 0.5, icon_bottom - s - 8.0, s, s);
                 }
                 match self.icons.get(&it.key).and_then(|o| o.as_ref()) {
+                    // (glass icons: every icon as a tile of thick glass, the clear ones too)
+                    Some(img) if self.cfg.glass_icons && self.cfg.clear_icons => {
+                        p.image(&glass_icon(&clear_icon(img), self.cfg.tinted_icons), r, 0.0, 1.0)
+                    }
+                    Some(img) if self.cfg.glass_icons => p.image(&glass_icon(img, self.cfg.tinted_icons), r, 0.0, 1.0),
                     Some(img) if self.cfg.clear_icons => p.image(&clear_icon(img), r, 0.0, 1.0),
                     Some(img) => p.image(img, r, 0.0, 1.0),
                     None => {
@@ -1424,7 +1441,7 @@ thread_local! {
 
 /// A dock icon as clear glass (Settings → Dock → "Clear icons"): the picture turned into frosted white, brighter where
 /// the icon is light, so its shape and its symbol show through the glass as macOS 26's clear icons do.
-fn clear_icon(img: &ImageData) -> ImageData {
+pub(crate) fn clear_icon(img: &ImageData) -> ImageData {
     CLEAR.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(i) = c.get(&img.id) {
@@ -1451,6 +1468,156 @@ fn clear_icon(img: &ImageData) -> ImageData {
     })
 }
 
+thread_local! {
+    /// The glass look of each icon, made once (by the icon's picture).
+    static GLASSY: std::cell::RefCell<HashMap<u64, ImageData>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// A dock icon as a tile of thick glass (Settings → "Dock: glass icons"): a dark glass body, the picture bent at the rim like
+/// through a lens (stretched into it, a little smeared, with a colour fringe), and flares of light at the top right and the
+/// bottom left. Made once per picture.
+pub(crate) fn glass_icon(img: &ImageData, tinted: bool) -> ImageData {
+    GLASSY.with(|c| {
+        let mut c = c.borrow_mut();
+        // (each picture, plain or tinted)
+        let key = img.id.wrapping_mul(2) + u64::from(tinted);
+        if let Some(i) = c.get(&key) {
+            return i.clone();
+        }
+        let out = make_glass_icon(img, tinted);
+        if c.len() > 200 {
+            c.clear();
+        }
+        c.insert(key, out.clone());
+        out
+    })
+}
+
+/// A colour of the rainbow (hue 0 - 1), a little pale (`sat`).
+fn rainbow(h: f32, sat: f32) -> [f32; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    [1.0 - sat + sat * r, 1.0 - sat + sat * g, 1.0 - sat + sat * b]
+}
+
+fn make_glass_icon(img: &ImageData, tinted: bool) -> ImageData {
+    let (sw, sh) = (img.width.max(1) as usize, img.height.max(1) as usize);
+    let src = &img.pixels;
+    if src.len() < sw * sh * 4 {
+        return img.clone();
+    }
+    let n = sw.max(sh).clamp(128, 256);
+    let nf = n as f32;
+    // a picture that fills its square keeps its size; a shape on its own sits a little smaller on the glass
+    let solid = src.chunks_exact(4).filter(|q| q[3] > 128).count() as f32 / (sw * sh) as f32;
+    let fill = if solid > 0.8 { 1.0 } else { 0.84 };
+    // the picture at (u, v) (0 - 1 across the tile), premultiplied BGRA 0 - 1, over the dark glass body
+    let sample = |u: f32, v: f32| -> [f32; 4] {
+        let fu = (u - 0.5) / fill + 0.5;
+        let fv = (v - 0.5) / fill + 0.5;
+        let mut px = [0.0f32; 4];
+        if (0.0..=1.0).contains(&fu) && (0.0..=1.0).contains(&fv) {
+            let x = (fu * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let y = (fv * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+            let (x0, y0) = (x as usize, y as usize);
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+            for (k, o) in px.iter_mut().enumerate() {
+                let at = |xx: usize, yy: usize| src[(yy * sw + xx) * 4 + k] as f32 / 255.0;
+                let a = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+                let b = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+                *o = a * (1.0 - ty) + b * ty;
+            }
+        }
+        // (tinted: the symbol in light grey)
+        if tinted {
+            let lum = 0.114 * px[0] + 0.587 * px[1] + 0.299 * px[2];
+            // (mid tones stay dark grey, only the bright parts turn light grey)
+            let lv = ((lum / px[3].max(1e-4) - 0.35) / 0.5).clamp(0.0, 1.0);
+            let g = ((0.20 + 0.72 * lv * lv * (3.0 - 2.0 * lv)) * px[3]).min(px[3]);
+            px = [g, g, g, px[3]];
+        }
+        // the body: dark glass (grey when tinted), a little lighter at the top
+        let ba = if tinted { 0.86 } else { 0.90 };
+        let shade = if tinted { 0.17 } else { 0.05 } + 0.07 * (1.0 - v.clamp(0.0, 1.0));
+        let body = [shade * 1.1 * ba, shade * ba, shade * 0.92 * ba, ba];
+        let k = 1.0 - px[3];
+        [px[0] + body[0] * k, px[1] + body[1] * k, px[2] + body[2] * k, px[3] + body[3] * k]
+    };
+    let (e, band, fr) = (5.0f32, 0.17f32, 0.12f32);
+    let half = 0.5 - 1.5 / nf;
+    let l = std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = vec![0u8; n * n * 4];
+    for j in 0..n {
+        for i in 0..n {
+            let x = (i as f32 + 0.5) / nf - 0.5;
+            let y = (j as f32 + 0.5) / nf - 0.5;
+            // a squircle: how far inside its edge, and the way out of it
+            let (ax, ay) = (x.abs().max(1e-6), y.abs().max(1e-6));
+            let rn = (ax.powf(e) + ay.powf(e)).powf(1.0 / e);
+            let d = half - rn;
+            let cover = (d * nf + 0.5).clamp(0.0, 1.0);
+            if cover <= 0.0 {
+                continue;
+            }
+            let (gx, gy) = (x.signum() * ax.powf(e - 1.0), y.signum() * ay.powf(e - 1.0));
+            let gl = (gx * gx + gy * gy).sqrt().max(1e-6);
+            let (nx, ny) = (gx / gl, gy / gl);
+            // the rim bends: what lies further in is drawn out to the edge, red a little less and blue a little more
+            let t = (1.0 - d / band).clamp(0.0, 1.0);
+            let s = band * 1.25 * t * t;
+            let mut c = [0.0f32; 4];
+            if t <= 0.0 {
+                c = sample(x + 0.5, y + 0.5);
+            } else {
+                for (ch, k) in [(2usize, 1.0 - fr), (1, 1.0), (0, 1.0 + fr)] {
+                    let mut acc = [0.0f32; 4];
+                    // (a smear along the bend, as through thick glass)
+                    for m in [0.9f32, 1.0, 1.1] {
+                        let q = sample(x + 0.5 - nx * s * k * m, y + 0.5 - ny * s * k * m);
+                        for (a, b) in acc.iter_mut().zip(q) {
+                            *a += b / 3.0;
+                        }
+                    }
+                    c[ch] = acc[ch];
+                    if ch == 1 {
+                        c[3] = acc[3];
+                    }
+                }
+            }
+            // the light: flares at the top right and the bottom left, blue inside turning orange at the edge, white in the
+            // middle of the line; and a faint line all round the very edge
+            let f = ((nx - ny) * l).max(0.0).powi(3) + ((ny - nx) * l).max(0.0).powi(3) * 0.85;
+            let prof = (-((t - 0.76) / 0.20).powi(2)).exp();
+            let hue = 0.62 - 0.62 * ((t - 0.5) / 0.5).clamp(0.0, 1.0);
+            let col = rainbow(hue, 0.9);
+            let white = ((prof - 0.80) / 0.20).clamp(0.0, 1.0);
+            // (tinted: softer flares)
+            let fa = (f * prof * if tinted { 0.8 } else { 1.7 }).clamp(0.0, 1.0);
+            let edge = (1.0 - d * nf / 1.6).clamp(0.0, 1.0) * 0.30 + 0.10 * (-((t - 0.93) / 0.05).powi(2)).exp();
+            let a = c[3];
+            // (BGRA: blue 0, green 1, red 2)
+            for (ch, hc) in [(2usize, col[0]), (1, col[1]), (0, col[2])] {
+                let lit = hc * (1.0 - white) + white;
+                c[ch] = (c[ch] * (1.0 - fa * 0.5) + (fa * lit + edge) * a).min(a);
+            }
+            let o = (j * n + i) * 4;
+            for k in 0..4 {
+                out[o + k] = (c[k] * cover * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    ImageData::from_pbgra(n as u32, n as u32, out)
+}
+
 /// A .png from the dock-icons folder if there is one, else the icon the shell shows for the file.
 fn load_icon(it: &Item, dir: &Path) -> Option<ImageData> {
     load_icon_named(it, dir, &[])
@@ -1475,7 +1642,30 @@ fn load_icon_named(it: &Item, dir: &Path, extra: &[String]) -> Option<ImageData>
             }
         }
     }
-    dragdrop::thumbnail(&it.path, 128)
+    // (no picture of its own: the shell's icon, remembered as plain, so the launcher can show it as clear glass)
+    let img = dragdrop::thumbnail(&it.path, 128);
+    if let Some(i) = &img {
+        mark_plain(i.id);
+    }
+    img
+}
+
+/// The pictures that are only the shell's icon (no picture of the app's own in the dock-icons folder), by id.
+static PLAIN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+
+/// The picture `id` is only Windows' icon for the app (the launcher shows those as clear glass).
+pub fn is_plain_icon(id: u64) -> bool {
+    PLAIN.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&id))).unwrap_or(false)
+}
+
+fn mark_plain(id: u64) {
+    if let Ok(mut g) = PLAIN.lock() {
+        let s = g.get_or_insert_with(std::collections::HashSet::new);
+        if s.len() > 4000 {
+            s.clear();
+        }
+        s.insert(id);
+    }
 }
 
 /// The pinned items as (path, label, icon file), lower case paths, for the launcher; and a counter that

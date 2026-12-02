@@ -62,7 +62,7 @@ const PKEY_FRIENDLY_NAME: PROPERTYKEY =
 const OWN_CHANGE: windows::core::GUID = windows::core::GUID::from_u128(0x6d1c2a4e_93b7_4f0a_b5e1_0d4e7a9c3f21);
 /// Hotkey ids for the volume keys (the shell's own hotkeys start at 0x4E00).
 const KEYS: [(i32, VIRTUAL_KEY); 3] = [(0x4F00, VK_VOLUME_UP), (0x4F01, VK_VOLUME_DOWN), (0x4F02, VK_VOLUME_MUTE)];
-/// The volume keys with Ctrl held: the small 2 % steps (a plain press moves 10 %).
+/// The volume keys with Ctrl held: the small 2 % steps (a plain press moves by the volume step, 2 % by default).
 const FINE_KEYS: [(i32, VIRTUAL_KEY); 2] = [(0x4F03, VK_VOLUME_UP), (0x4F04, VK_VOLUME_DOWN)];
 
 /// Last known output volume (an `f32` as bits; negative = not known yet) and panel brightness
@@ -323,7 +323,12 @@ impl Module for Osd {
                 LEVEL_BITS.store(level.to_bits(), Ordering::Relaxed);
                 self.muted = muted;
                 if (changed || forced) && cx.cfg.osd.volume {
-                    cx.fx.peek(self.volume_peek());
+                    // (the macOS pop-up under the top bar instead of the notch's, when it is on)
+                    if cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                        crate::toasts::hud(0, level, muted, &short_device(&self.device));
+                    } else {
+                        cx.fx.peek(self.volume_peek());
+                    }
                 }
             }
             OsdMsg::NextDevice => {
@@ -346,8 +351,14 @@ impl Module for Osd {
                     ("Output", "Couldn't switch device".to_string())
                 };
                 let color = if ok { palette::BLUE } else { palette::ORANGE };
-                cx.fx
-                    .peek(Peek::new(Icon::Headphones, color, title, sub).key("osd-device").duration_ms(2400).instant());
+                // (with the macOS pop-ups, a switched output shows on the volume pop-up)
+                if ok && cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                    crate::toasts::hud(0, self.level, self.muted, &sub);
+                } else {
+                    cx.fx.peek(
+                        Peek::new(Icon::Headphones, color, title, sub).key("osd-device").duration_ms(2400).instant(),
+                    );
+                }
             }
             OsdMsg::MicState(muted) => self.mic_muted = Some(muted),
             OsdMsg::Mic(muted) => {
@@ -366,7 +377,9 @@ impl Module for Osd {
                 let changed = self.brightness != Some(b);
                 self.brightness = Some(b);
                 BRIGHT_PCT.store(b.min(100) as i32, Ordering::Relaxed);
-                if changed && cx.cfg.osd.brightness {
+                if changed && cx.cfg.osd.brightness && cx.cfg.menubar.enabled && cx.cfg.menubar.mac_hud {
+                    crate::toasts::hud(1, b.min(100) as f32 / 100.0, false, "Display");
+                } else if changed && cx.cfg.osd.brightness {
                     let frac = b.min(100) as f32 / 100.0;
                     cx.fx.peek(
                         Peek::new(Icon::Brightness, Color::white(0.92), "Brightness", "")
@@ -503,7 +516,11 @@ fn volume_worker(rx: Receiver<Cmd>, tx: Sender<Cmd>, bus: Bus) {
                         // either volume key unmutes, as in Windows
                         let _ = v.SetMute(false, &OWN_CHANGE);
                         let _ = v.SetMasterVolumeLevelScalar(
-                            stepped(level, dir.signum(), if dir.abs() >= 2 { 2 } else { 10 }),
+                            stepped(
+                                level,
+                                dir.signum(),
+                                if dir.abs() >= 2 { 2 } else { STEP.load(Ordering::Relaxed).max(1) },
+                            ),
                             &OWN_CHANGE,
                         );
                         report(v, &bus);
@@ -574,6 +591,59 @@ unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     let id = p.to_string().ok();
     CoTaskMemFree(Some(p.0 as *const std::ffi::c_void));
     id
+}
+
+/// The playback devices (id, name, whether it is the default), for the menu bar's floating mixer. Call from a worker thread.
+pub fn outputs() -> Vec<(String, String, bool, f32)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return Vec::new();
+        };
+        let cur = en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| device_id(&d));
+        let mut out = Vec::new();
+        if let Ok(list) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            for i in 0..list.GetCount().unwrap_or(0) {
+                if let Ok(d) = list.Item(i) {
+                    if let Some(id) = device_id(&d) {
+                        let on = Some(&id) == cur.as_ref();
+                        let vol = d
+                            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                            .ok()
+                            .and_then(|v| v.GetMasterVolumeLevelScalar().ok())
+                            .unwrap_or(0.5);
+                        out.push((id, short_device(&device_name(&d)), on, vol));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Sets the volume of the playback device `id` (the menu bar's floating mixer; call from a worker thread).
+pub fn set_output_volume(id: &str, v: f32) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let w: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(d) = en.GetDevice(PCWSTR(w.as_ptr())) else {
+            return;
+        };
+        if let Ok(vol) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            let _ = vol.SetMute(false, std::ptr::null());
+            let _ = vol.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+        }
+    }
+}
+
+/// Makes `id` the default playback device (on its own thread), from the menu bar's floating mixer.
+pub fn use_output(id: String) {
+    let _ = std::thread::Builder::new().name("osd-use-output".into()).spawn(move || {
+        let _ = set_default_output(&id);
+    });
 }
 
 /// Pick the playback device after the current default and make it the default.

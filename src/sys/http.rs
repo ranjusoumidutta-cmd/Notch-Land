@@ -8,6 +8,21 @@ use windows::Win32::Networking::WinHttp::*;
 
 use crate::util::wide;
 
+thread_local! {
+    /// The headers of the last response on this thread.
+    static LAST_HEADERS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// A header of the last response on this thread (any case), such as a rate-limit count.
+pub fn last_header(name: &str) -> Option<String> {
+    LAST_HEADERS.with(|h| {
+        h.borrow().lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    })
+}
+
 struct Handle(*mut core::ffi::c_void);
 
 impl Drop for Handle {
@@ -157,6 +172,29 @@ pub fn request(
             &mut len,
             &mut idx,
         );
+
+        // all the response's headers, kept for `last_header`
+        let mut hlen = 0u32;
+        let mut hidx = 0u32;
+        let _ = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_RAW_HEADERS_CRLF, PCWSTR::null(), None, &mut hlen, &mut hidx);
+        let mut raw = String::new();
+        if hlen > 0 {
+            let mut hb = vec![0u16; hlen as usize / 2 + 1];
+            let mut hidx = 0u32;
+            if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_RAW_HEADERS_CRLF,
+                PCWSTR::null(),
+                Some(hb.as_mut_ptr() as *mut _),
+                &mut hlen,
+                &mut hidx,
+            )
+            .is_ok()
+            {
+                raw = String::from_utf16_lossy(&hb[..(hlen as usize / 2).min(hb.len())]);
+            }
+        }
+        LAST_HEADERS.with(|h| *h.borrow_mut() = raw);
 
         let mut buf = vec![0u8; 16 * 1024];
         loop {

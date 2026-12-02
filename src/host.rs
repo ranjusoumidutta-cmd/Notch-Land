@@ -562,11 +562,12 @@ impl Host {
             // the Siri orb is a glass ball whatever the edge-bend slider says
             let amt = if style & 15 == 3 { amt.max(0.6) } else { amt };
             // the Siri orb is a glass ball whatever the edge-bend slider says
+            // (a light-glass piece shows its own blur even with the edge bend off)
+            let amt = if style & 0x80 != 0 { amt.max(0.002) } else { amt };
             let amt = match style & 15 {
                 3 => amt.max(0.6),
                 // the launcher's own blur shows even with the edge bend off (it then bends nothing)
-                4 => amt.max(0.002),
-                // the launcher's buttons are lenses: they always bend a little
+                4 | 7 | 8 => amt.max(0.002), // the launcher's buttons are lenses: they always bend a little
                 6 => amt.max(0.45),
                 _ => amt,
             };
@@ -574,6 +575,18 @@ impl Host {
         }
         // the live picture follows the pieces at once, even while the screen behind stands still
         crate::glasscap::flush();
+    }
+
+    /// The window moved (a widget being dragged): its live glass looks at the screen where the window is now.
+    pub fn glass_follow(&mut self) {
+        let key = self._root.as_raw() as usize;
+        let Some((ox, oy)) = crate::glasscap::offset(key) else { return };
+        for g in &self.glass {
+            if let Some((_, _, b, _, _)) = g.cap.as_ref() {
+                let _ = b.SetOffset(v2(ox, oy));
+            }
+        }
+        crate::glasscap::moved();
     }
 }
 
@@ -1149,6 +1162,12 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     }
     // the capture stopped while this piece was out of sight: it starts again
     let restart = want && !crate::glasscap::running();
+    // (the window may have moved since: the live picture is looked up where it is now)
+    if want {
+        if let (Some((_, _, b, _, _)), Some((ox, oy))) = (g.cap.as_ref(), crate::glasscap::offset(key)) {
+            let _ = b.SetOffset(v2(ox, oy));
+        }
+    }
     let now = if want { [r.x, r.y, r.w, r.h, rad, op, amt, f32::from(style)] } else { [-1.0; 8] };
     if now == g.rlast && !restart {
         return;
@@ -1161,7 +1180,7 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     if !want {
         let _ = v.SetIsVisible(false);
         let _ = sv.SetIsVisible(false);
-        crate::glasscap::place(key, idx, None, 0);
+        crate::glasscap::place(key, idx, None, 0, 0.0);
         return;
     }
     if !was_on || restart {
@@ -1182,5 +1201,5 @@ fn bend_piece(c: &Compositor, key: usize, idx: usize, g: &mut Glass, r: Rect, ra
     let _ = sv.SetOpacity(op);
     let _ = v.SetIsVisible(true);
     let _ = sv.SetIsVisible(true);
-    crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style);
+    crate::glasscap::place(key, idx, Some([r.x, r.y, r.w, r.h, rad, amt]), style, op);
 }

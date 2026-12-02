@@ -990,6 +990,16 @@ impl App {
         crate::glasscap::set_outward(self.cfg.launcher.glass_out);
         crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
         crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
+        crate::glasscap::set_stretch_fringe(self.cfg.launcher.glass_stretch, self.cfg.launcher.glass_fringe);
+        crate::glasscap::set_liquid(
+            self.cfg.launcher.glass_blur_k,
+            self.cfg.launcher.glass_tint_hue,
+            self.cfg.launcher.glass_tint,
+            self.cfg.launcher.glass_jelly,
+            self.cfg.launcher.glass_light_follow,
+            self.cfg.launcher.glass_materialize,
+        );
+        crate::glasscap::set_snell(self.cfg.glass.snell_ior, self.cfg.glass.snell_thick, self.cfg.glass.snell_round);
         crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
         crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
         crate::launcher::mac27::set_edge(
@@ -1163,6 +1173,17 @@ impl App {
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_HOTKEY => {
                 let id = wp.0 as i32;
+                // (Ctrl+Alt+G: a picture of the screen with the glass in it)
+                if id == 0x7A11 {
+                    let p = match crate::glasscap::glass_shot() {
+                        Some(_) => {
+                            Peek::new(Icon::Camera, palette::BLUE, "Glass picture saved", "In your Pictures folder")
+                        }
+                        None => Peek::new(Icon::Camera, palette::ORANGE, "Glass picture failed", "See notch.log"),
+                    };
+                    self.push_peek(p.duration_ms(3500).key("glass-shot"));
+                    return Some(LRESULT(0));
+                }
                 if let Some(h) = self.hotkeys.iter().find(|h| h.id == id) {
                     let a = h.action;
                     self.on_hotkey(a);
@@ -1278,6 +1299,9 @@ impl App {
                 if let Some(t) = self.tray.as_mut() {
                     t.readd();
                 }
+                // (the widgets belonged to the old desktop window: they are made again on the new one)
+                self.desk = None;
+                self.desk_sync();
                 Some(LRESULT(0))
             }
             _ => None,
@@ -2455,6 +2479,20 @@ impl App {
                 crate::glasscap::set_outward(self.cfg.launcher.glass_out);
                 crate::glasscap::set_glass_shape(self.cfg.launcher.glass_band, self.cfg.launcher.glass_pull);
                 crate::glasscap::set_launcher_blur(self.cfg.launcher.own_blur);
+                crate::glasscap::set_stretch_fringe(self.cfg.launcher.glass_stretch, self.cfg.launcher.glass_fringe);
+                crate::glasscap::set_liquid(
+                    self.cfg.launcher.glass_blur_k,
+                    self.cfg.launcher.glass_tint_hue,
+                    self.cfg.launcher.glass_tint,
+                    self.cfg.launcher.glass_jelly,
+                    self.cfg.launcher.glass_light_follow,
+                    self.cfg.launcher.glass_materialize,
+                );
+                crate::glasscap::set_snell(
+                    self.cfg.glass.snell_ior,
+                    self.cfg.glass.snell_thick,
+                    self.cfg.glass.snell_round,
+                );
                 crate::launcher::mac27::set_bar_width(self.cfg.launcher.bar_width);
                 crate::launcher::mac27::set_orb(self.cfg.launcher.orb_size, self.cfg.launcher.orb_y);
                 crate::launcher::mac27::set_edge(
@@ -2511,6 +2549,11 @@ impl App {
         self.hotkeys.extend(combos);
         errors.extend(combo_errors);
         self.dictate_vk = hotkeys::parse(&self.cfg.hotkeys.dictate).map_or(0, |(_, vk)| vk as u16);
+        // Ctrl+Alt+G: a picture of the screen with the glass in it (id 0x7A11, out of the other hotkeys' way)
+        unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
+            let _ = RegisterHotKey(Some(self.hwnd), 0x7A11, HOT_KEY_MODIFIERS(0x0001 | 0x0002 | 0x4000), 0x47);
+        }
         if !errors.is_empty() {
             log!("hotkey problems: {errors:?}");
             self.push_peek(
@@ -2540,7 +2583,9 @@ impl App {
             let wpx = (win_w * scale).ceil() as i32;
             let hpx = (win_h * scale).ceil() as i32;
             let m = mi.rcMonitor;
-            let top = if mi.rcWork.top > m.top { mi.rcWork.top } else { m.top };
+            // (the menu bar's own reservation does not push the notch down: it stays at the very top)
+            let work_top = mi.rcWork.top - crate::menubar::reserved_px();
+            let top = if work_top > m.top { work_top } else { m.top };
             // the island floats a little below the top edge
             let top = top + if self.island_now() { (10.0 * scale).round() as i32 } else { 0 };
             let x = (m.left + m.right) / 2 - wpx / 2 + (self.cfg.appearance.offset_x * scale).round() as i32;
@@ -4853,7 +4898,15 @@ impl App {
     /// Messages for the windows of the desktop widgets.
     pub fn desk_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let d = self.desk.as_mut()?;
-        d.handle(&self.gfx, hwnd, msg, wp, lp)
+        let r = d.handle(&self.gfx, hwnd, msg, wp, lp);
+        // the Ask Siri widget was clicked
+        match crate::desk::take_action() {
+            Some((1, x, y)) => self.launcher_siri_at(x, y),
+            Some((2, _, _)) => self.launcher_voice_toggle(),
+            Some((3, _, _)) => self.snip_toggle(),
+            _ => {}
+        }
+        r
     }
 
     /// Make the desktop widgets match the settings.
@@ -5134,6 +5187,7 @@ impl App {
                 crate::menubar::BarCmd::Quit => self.on_menu(tray::CMD_QUIT),
                 crate::menubar::BarCmd::Volume(v) => modules::osd::set_volume(&self.bus, v),
                 crate::menubar::BarCmd::Brightness(p) => modules::osd::set_brightness(p),
+                crate::menubar::BarCmd::NextOutput => modules::osd::request_next_output(&self.bus),
                 crate::menubar::BarCmd::Siri(x, y) => self.launcher_siri_at(x, y),
             }
         }

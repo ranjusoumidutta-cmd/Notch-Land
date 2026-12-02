@@ -378,6 +378,7 @@ fn slider_row(
     let lift = ui.spring(gkey(tag, 3), if drag.is_some() { 1.0 } else { 0.0 }, 0.22, 1.0);
     let fill = if muted { Color::white(0.30) } else { crate::modules::widgets::GLASS_GREY };
     let tr = Rect::new(track.x, track.cy() - 3.0, track.w, 6.0);
+    crate::modules::widgets::knob_show(ui.spring(gkey(tag, 7), if hot { 1.0 } else { 0.0 }, 0.2, 1.0));
     crate::modules::widgets::glass_slider(
         ui.p,
         tr,
@@ -484,6 +485,41 @@ unsafe fn scan(en: &IMMDeviceEnumerator, icons: &mut HashMap<String, Option<Imag
     }
     rows.sort_by_key(|r| r.name.to_lowercase());
     rows
+}
+
+/// The programs making sound on the default output (key, name, level, muted, picture), for the menu bar's floating mixer.
+/// Call from a worker thread: it uses the audio session API (the pictures are looked up once per thread).
+pub fn snapshot() -> Vec<(String, String, f32, bool, Option<ImageData>)> {
+    thread_local! {
+        static ICONS: std::cell::RefCell<HashMap<String, Option<ImageData>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return Vec::new();
+        };
+        ICONS
+            .with(|ic| scan(&en, &mut ic.borrow_mut()))
+            .into_iter()
+            .map(|r| (r.key, r.name, r.level, r.muted, r.icon))
+            .collect()
+    }
+}
+
+/// Sets a program's volume (the menu bar's floating mixer; call from a worker thread).
+pub fn set_app_level(key: &str, v: f32) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        for (k, _, vol) in sessions(&en) {
+            if k == key {
+                let _ = vol.SetMute(false, std::ptr::null());
+                let _ = vol.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+            }
+        }
+    }
 }
 
 /// "C:\...\spotify.exe" → "Spotify".

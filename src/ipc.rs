@@ -37,6 +37,7 @@ pub fn acquire_single_instance() -> Option<HANDLE> {
     unsafe {
         let h = CreateMutexW(None, true, w!("Local\\DynamicNotch.SingleInstance")).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
             None
         } else {
             Some(h)

@@ -440,6 +440,12 @@ fn slider_row(ui: &mut Ui, row: Rect, icon: Icon, name: &str, value: Option<f32>
         crate::modules::widgets::GLASS_BLUE
     };
     let tr = Rect::new(track.x, track.cy() - 3.0, track.w, 6.0);
+    crate::modules::widgets::knob_show(ui.spring(
+        rect_key(row, "bloom-slider-show"),
+        if hover || pressed { 1.0 } else { 0.0 },
+        0.2,
+        1.0,
+    ));
     crate::modules::widgets::glass_slider(
         ui.p,
         tr,

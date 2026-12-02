@@ -212,35 +212,59 @@ impl TextField {
 /// Returns true when `r` was clicked. The knob moves like Apple's Liquid Glass: it lifts into a glass lens while
 /// it is held or moving, springs across (a touch past and back) and settles back into the white capsule.
 pub fn switch(ui: &mut Ui, r: Rect, on: bool, _accent: Color) -> bool {
-    let track = Rect::centered(r.cx(), r.cy(), 44.0, 24.0);
+    // (the Wi-Fi menu's switch, everywhere: its shape, scaled down to fit the room it is given, so it is never cut off)
+    let tw = r.w.clamp(30.0, 54.0);
+    let k = tw / 54.0;
+    let track = Rect::centered(r.cx(), r.cy(), tw, 26.0 * k);
+    let trr = track.h * 0.5;
     if ui.hovered(r) {
         ui.hot = true;
     }
-    // Alcove keeps to black and white: a white track with a dark knob when on
-    let al = crate::ui::look_alcove();
     let key = rect_key(r, "switch");
     let target = if on { 1.0 } else { 0.0 };
-    let pos = if al { ui.glide(key, target) } else { ui.spring(key, target, 0.42, 0.68) };
+    // (a firm spring: it hardly runs past the end, so nothing flickers as it settles)
+    let pos = ui.spring(key, target, 0.40, 0.86);
     let t = pos.clamp(0.0, 1.0);
     // the same blue as the top bar's switches
-    let on_col = if al { Color::white(0.92) } else { GLASS_BLUE };
-    ui.p.fill_rounded(track, 12.0, Color::white(0.15).lerp(on_col, t));
-    ui.glow(track, 12.0);
+    let on_col = GLASS_BLUE;
+    let off_col = Color::rgba(1.0, 1.0, 1.0, 0.20);
+    ui.p.fill_rounded(track, trr, off_col.lerp(on_col, t));
+    ui.glow(track, trr);
     if t < 0.98 {
-        ui.p.stroke_rounded(track.inset(0.5), 12.0, 1.0, Color::white(0.08 * (1.0 - t)));
+        ui.p.stroke_rounded(track.inset(0.5), trr, 1.0, Color::white(0.08 * (1.0 - t)));
     }
-    if al {
-        let kx = (track.x + 12.0) + (track.w - 24.0) * t;
-        ui.p.fill_circle(kx, track.cy() + 0.6, 9.0, Color::black(0.18));
-        ui.p.fill_circle(kx, track.cy(), 9.0, Color::white(1.0).lerp(palette::INK, t));
-    } else {
-        let lift_to = if ui.pressed(r) || (pos - target).abs() > 0.04 { 1.0 } else { 0.0 };
-        let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
-        // the track as it looks under the glass (its colour over the dark panel)
-        let under = Color::rgba(0.17, 0.17, 0.18, 1.0).lerp(on_col, t);
-        glass_knob(ui.p, track, pos, lift, under, (26.0, 19.0), 2.5, PANEL_BEHIND);
+    // the knob turns into glass while it is held and for a moment after each flip, then settles back into white
+    let since = flip_age(key, on);
+    if since < 0.7 {
+        ui.animate();
     }
+    let lift_to = if ui.pressed(r) || since < 0.32 { 1.0 } else { 0.0 };
+    let lift = ui.spring(rect_key(r, "switch-lift"), lift_to, 0.22, 1.0);
+    // the track as it looks under the glass (its colour over the dark panel)
+    let under = Color::rgba(0.27, 0.27, 0.29, 1.0).lerp(on_col, t);
+    glass_knob(ui.p, track, pos, lift, under, (32.0 * k, 21.0 * k), 2.5 * k, PANEL_BEHIND);
     ui.clicked(r)
+}
+
+thread_local! {
+    /// Each switch: whether it was last on, and when it was flipped.
+    static FLIPS: std::cell::RefCell<std::collections::HashMap<u64, (bool, Option<std::time::Instant>)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Seconds since the switch `key` was last flipped (a long time when it never was while showing).
+fn flip_age(key: u64, on: bool) -> f32 {
+    FLIPS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 512 {
+            m.clear();
+        }
+        let e = m.entry(key).or_insert((on, None));
+        if e.0 != on {
+            *e = (on, Some(std::time::Instant::now()));
+        }
+        e.1.map_or(9.0, |a| a.elapsed().as_secs_f32())
+    })
 }
 
 /// Apple's Liquid Glass switch knob. At rest a solid white capsule; while `lift` (0 - 1) is up it grows and turns
@@ -298,7 +322,136 @@ pub fn glass_slider(
         let k = 1.0 - cf;
         [fill.r * cf + empty.r * ce * k, fill.g * cf + empty.g * ce * k, fill.b * cf + empty.b * ce * k, cf + ce * k]
     };
+    // (only while the pointer is over the slider or it is dragged: it grows in from a little smaller as it shows)
+    let show = KNOB_SHOW.with(|k| k.replace(0.0)).max(lift).clamp(0.0, 1.0);
+    if show < 0.01 {
+        return;
+    }
+    let s = show * show * (3.0 - 2.0 * show);
+    let a0 = p.alpha;
+    p.alpha = a0 * s;
+    let base = (base.0 * (0.6 + 0.4 * s), base.1 * (0.6 + 0.4 * s));
+    // (jelly: stretched out while it moves forward, squeezed while it moves back, wobbling back after)
+    let (jx, jy) = jelly(track, track.x + track.w * f, lift);
+    let base = (base.0 * jx, base.1 * jy);
     knob_at(p, track.x + track.w * f, track.cy(), base, lift, &SLIDER_GLASS, behind, fill, &scene);
+    p.alpha = a0;
+}
+
+thread_local! {
+    /// Each slider's jelly: where its knob was, the stretch, how fast the stretch changes, when it was last drawn, its
+    /// smoothed speed, which way it last moved (1 forward, -1 back) and when.
+    #[allow(clippy::type_complexity)]
+    static JELLY: std::cell::RefCell<Vec<(i64, f32, f32, f32, std::time::Instant, f32, f32, std::time::Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A slider's knob is still stretched or wobbling (keep drawing).
+pub fn jelly_moving() -> bool {
+    JELLY.with(|j| {
+        j.borrow().iter().any(|e| (e.2.abs() > 0.003 || e.3.abs() > 0.05) && e.4.elapsed().as_secs_f32() < 0.5)
+    })
+}
+
+/// How far a knob being dragged forward stretches (1 = twice as wide), and how far one dragged back squeezes.
+const JELLY_FWD: f32 = 0.5;
+const JELLY_BACK: f32 = 0.5;
+/// How long after the knob last moved it still counts as being dragged that way (the pointer's moves come in steps).
+const JELLY_HOLD: f32 = 0.11;
+
+/// How much the knob of the slider on `track` is stretched (across, down) now that it is at `x`, `lift` showing whether
+/// it is held. While it is dragged forward it stays stretched out (up to twice as wide, more the faster it goes), while
+/// it is dragged back it stays squeezed (down to half as wide); once it stops, or is let go, it springs back to its shape
+/// and wobbles like jelly.
+fn jelly(track: Rect, x: f32, lift: f32) -> (f32, f32) {
+    let key = ((track.y * 4.0).round() as i64) * 1_000_000 + (track.x * 4.0).round() as i64;
+    let now = std::time::Instant::now();
+    let shape = |d: f32| (1.0 + d, 1.0 / (1.0 + d).max(0.4).sqrt());
+    JELLY.with(|j| {
+        let mut j = j.borrow_mut();
+        j.retain(|e| e.4.elapsed().as_secs_f32() < 5.0);
+        let Some(e) = j.iter_mut().find(|e| e.0 == key) else {
+            j.push((key, x, 0.0, 0.0, now, 0.0, 0.0, now));
+            return (1.0, 1.0);
+        };
+        let dt = now.duration_since(e.4).as_secs_f32();
+        e.4 = now;
+        if dt <= 0.0005 {
+            return shape(e.2);
+        }
+        // (it was not drawn for a while (hidden): start again from here, without a jump)
+        if dt > 0.12 {
+            e.1 = x;
+            e.2 = 0.0;
+            e.3 = 0.0;
+            e.5 = 0.0;
+            return (1.0, 1.0);
+        }
+        let dt = dt.min(0.05);
+        // how fast the knob moves (points a second, forward positive), smoothed over the pointer's steps
+        let v = (x - e.1) / dt;
+        let moved = (x - e.1).abs() > 0.05;
+        e.1 = x;
+        if moved {
+            e.6 = v.signum();
+            e.7 = now;
+            e.5 += (v.abs() - e.5) * (dt / 0.06).min(1.0);
+        }
+        let held = lift > 0.5;
+        let going = held && now.duration_since(e.7).as_secs_f32() < JELLY_HOLD;
+        if !going {
+            e.5 *= (1.0 - dt / 0.08).max(0.0);
+        }
+        // (held stretched while it is dragged: most of the stretch at once, the rest as it goes faster)
+        let amount = if going { (0.55 + 0.45 * (e.5 / 900.0).min(1.0)).min(1.0) } else { 0.0 };
+        let target = if e.6 >= 0.0 { JELLY_FWD * amount } else { -JELLY_BACK * amount };
+        // (a soft spring, in small steps so it stays steady: quick to stretch, then it overshoots and wobbles back)
+        let steps = (dt / 0.004).ceil().max(1.0) as i32;
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            e.3 += ((target - e.2) * 420.0 - e.3 * 11.0) * h;
+            e.2 += e.3 * h;
+        }
+        e.2 = e.2.clamp(-0.6, 1.3);
+        shape(e.2)
+    })
+}
+
+thread_local! {
+    /// While a window with live glass draws (the menu bar): the lifted knobs (rectangle, corner radius, how far up), so
+    /// it can put real glass under them. Their own drawing then leaves the stand-in panel colour out.
+    static LIVE_KNOBS: std::cell::RefCell<Option<Vec<(Rect, f32, f32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The knobs drawn from now on get real glass under them; `live_knobs_take` hands them over.
+pub fn live_knobs_begin() {
+    LIVE_KNOBS.with(|k| *k.borrow_mut() = Some(Vec::new()));
+}
+
+/// The lifted knobs drawn since `live_knobs_begin` (and knobs are drawn the usual way again).
+pub fn live_knobs_take() -> Vec<(Rect, f32, f32)> {
+    LIVE_KNOBS.with(|k| k.borrow_mut().take().unwrap_or_default())
+}
+
+fn live_knob(k: Rect, rad: f32, e: f32) -> bool {
+    LIVE_KNOBS.with(|l| match l.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push((k, rad, e));
+            true
+        }
+        None => false,
+    })
+}
+
+thread_local! {
+    /// How much the next slider's knob shows (0 - 1), set just before `glass_slider` (see `knob_show`).
+    static KNOB_SHOW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// How much the knob of the slider drawn next shows (0 hidden - 1 shown): the knob shows while the pointer is over
+/// its slider or it is dragged, otherwise only the line shows (Apple's minimal look).
+pub fn knob_show(v: f32) {
+    KNOB_SHOW.with(|k| k.set(v));
 }
 
 /// Signed distance from a point to a rounded rectangle (below 0 inside), in the same units.
@@ -320,7 +473,7 @@ struct GlassLook {
 }
 
 /// The switches' knob: a round-ish knob that becomes a wide, clear lens; the track shows a little smaller inside.
-const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.5, widen: 0.6, mag_y: 1.6, rim: 0.075 };
+const SWITCH_GLASS: GlassLook = GlassLook { grow: 0.28, widen: 0.32, mag_y: 1.6, rim: 0.075 };
 /// The sliders' knob: it only swells a little; the line runs straight through its clear middle.
 const SLIDER_GLASS: GlassLook = GlassLook { grow: 0.16, widen: 0.22, mag_y: 1.0, rim: 0.075 };
 
@@ -354,6 +507,8 @@ fn knob_at(
             let s = 3.0 * i as f32;
             p.fill_rounded(k.inset(-s), rad + s, glow.with_a(0.03 * e * glow.a));
         }
+        // (over real glass: clear, only the track, the rim and the light are drawn)
+        let behind = if live_knob(k, rad, e) { Color::rgba(0.0, 0.0, 0.0, 0.0) } else { behind };
         lens(p, k, rad, e, look, behind, scene);
     }
     // the white knob melts into the glass as it lifts, and comes back as it settles
@@ -531,6 +686,7 @@ pub fn slider(ui: &mut Ui, r: Rect, frac: f32, _accent: Color) -> Option<f32> {
         ui.hot = true;
     }
     let lift = ui.spring(rect_key(r, "slider-lift"), if held { 1.0 } else { 0.0 }, 0.22, 1.0);
+    knob_show(ui.spring(rect_key(r, "slider-show"), if held || ui.hovered(r) { 1.0 } else { 0.0 }, 0.2, 1.0));
     glass_slider(ui.p, track, shown, lift, GLASS_BLUE, Color::white(0.15), (26.0, 18.0), PANEL_BEHIND);
     if ui.clicked(r) {
         let v = ui.input.click.map(|(_, (ux, _))| at(ux));

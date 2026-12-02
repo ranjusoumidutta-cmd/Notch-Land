@@ -596,6 +596,26 @@ pub struct LauncherCfg {
     pub own_blur: f32,
     /// The results' blur fades all the way to a light blur toward the bottom (off: it fades gently).
     pub blur_fade_strong: bool,
+    /// The launcher's glass as light glass: a very light blur (4 px), the rest refraction with a big saturation boost, so
+    /// the words stay easy to read (off: the blur as it is).
+    pub glass_light: bool,
+    /// How much the launcher's bottom edge stretches the words as they leave (0 = like the other edges, 1 = full).
+    pub glass_stretch: f32,
+    /// How much colour fringe (rainbow) the live glass has at its edges (0 = none, 1 = strong).
+    pub glass_fringe: f32,
+    /// Apple's Liquid Glass: how much the live glass blurs (x the usual, 0.25 - 1.5).
+    pub glass_blur_k: f32,
+    /// The tint of the live glass: its hue (degrees) and strength (0 = clear glass).
+    pub glass_tint_hue: f32,
+    pub glass_tint: f32,
+    /// How much glass swells and wobbles when it is pressed (1 = as designed).
+    pub glass_jelly: f32,
+    /// The highlights on the glass take their light from the pointer.
+    pub glass_light_follow: bool,
+    /// A soft shadow round the launcher's glass, lighter over light backgrounds (0 = none).
+    pub glass_shadow: f32,
+    /// The refraction grows in as glass appears, instead of the glass only fading in.
+    pub glass_materialize: bool,
     /// The glass: how wide its bending rim is (screen pixels) and how deep it bends.
     pub glass_band: f32,
     pub glass_pull: f32,
@@ -651,6 +671,16 @@ impl Default for LauncherCfg {
             glass_dock: false,
             glass_out: false,
             own_blur: 0.0,
+            glass_light: false,
+            glass_stretch: 1.0,
+            glass_fringe: 0.35,
+            glass_blur_k: 1.0,
+            glass_tint_hue: 210.0,
+            glass_tint: 0.0,
+            glass_jelly: 1.0,
+            glass_light_follow: true,
+            glass_shadow: 0.5,
+            glass_materialize: true,
             blur_fade_strong: false,
             glass_band: 24.0,
             glass_pull: 1.0,
@@ -715,6 +745,16 @@ pub struct MenubarCfg {
     pub glass_menus: bool,
     /// How strong the blur behind the glass cards is (0.2 = see-through, 1 = full).
     pub glass_blur: f32,
+    /// White rims on the Control Center's buttons and cards (off: no rims, and the glass bends harder at the corners).
+    pub cc_rims: bool,
+    /// The macOS volume and brightness pop-ups under the top bar (off: the notch shows them).
+    pub mac_hud: bool,
+    /// The Control Center, the volume pop-up and the Sound mixer as clear glass (a hairline edge, a gentle blur).
+    pub clear_glass: bool,
+    /// Thick glass, as in macOS 27: bigger glass bends deeper, with bright rims and a soft shadow (off: the thin look).
+    pub thick_glass: bool,
+    /// Lighter glass: what moves behind it is redrawn about 60 times a second, no colour fringe, a coarser frost.
+    pub glass_lite: bool,
     /// Hot corners: what resting the pointer in each corner of the main screen does ("off", "mission", "desktop",
     /// "notifications", "lock", "spotlight").
     pub corner_tl: String,
@@ -732,6 +772,11 @@ impl Default for MenubarCfg {
             opacity: 0.0,
             glass_menus: true,
             glass_blur: 0.2,
+            cc_rims: false,
+            mac_hud: true,
+            clear_glass: true,
+            thick_glass: true,
+            glass_lite: true,
             corner_tl: "off".into(),
             corner_tr: "off".into(),
             corner_bl: "mission".into(),
@@ -786,6 +831,10 @@ pub struct DockCfg {
     pub refract: bool,
     /// The icons as clear glass (macOS 26's clear look).
     pub clear_icons: bool,
+    /// Every icon as a tile of thick glass, its edge bending the picture with a colour fringe and flares of light.
+    pub glass_icons: bool,
+    /// The glass icons tinted: grey glass, the symbol in light grey.
+    pub tinted_icons: bool,
 }
 
 impl Default for DockCfg {
@@ -809,6 +858,8 @@ impl Default for DockCfg {
             blur: 0.25,
             refract: true,
             clear_icons: false,
+            glass_icons: true,
+            tinted_icons: false,
         }
     }
 }
@@ -967,8 +1018,11 @@ pub struct GeminiCfg {
     pub system_prompt: String,
     /// "Let Siri see your screen": a small picture of the screen goes with each question (off until switched on).
     pub see_screen: bool,
+    /// The order Siri asks its services in (ids from `AI_SERVICES`; empty: the old order, from `provider`).
+    pub order: Vec<String>,
+    /// OpenRouter's paid model (used with the OpenRouter key; it spends the account's credit).
+    pub or_model: String,
 }
-
 impl Default for GeminiCfg {
     fn default() -> Self {
         Self {
@@ -982,10 +1036,41 @@ impl Default for GeminiCfg {
                 Keep answers short and clear. Plain text, no markdown headings."
                 .into(),
             see_screen: false,
+            order: Vec::new(),
+            or_model: "anthropic/claude-haiku-5.5".into(),
         }
     }
 }
 
+/// Every service Siri can ask, as (id, short name for Settings).
+pub const AI_SERVICES: [(&str, &str); 5] = [
+    ("groq", "Groq"),
+    ("cloudflare", "Cloudflare"),
+    ("gemini", "Gemini"),
+    ("openrouter_free", "OR free"),
+    ("openrouter_paid", "OR paid"),
+];
+
+impl GeminiCfg {
+    /// The order Siri asks its services in: the saved one (unknown names left out, missing ones added at the end),
+    /// or, before one is saved, the old order from "Answer with"; OpenRouter's free model, then its paid one, last.
+    pub fn order_ids(&self) -> Vec<String> {
+        let base: Vec<String> = if !self.order.is_empty() {
+            self.order.clone()
+        } else if self.provider.trim().eq_ignore_ascii_case("gemini") {
+            ["gemini", "cloudflare", "groq"].iter().map(|s| s.to_string()).collect()
+        } else {
+            ["groq", "cloudflare", "gemini"].iter().map(|s| s.to_string()).collect()
+        };
+        let mut out: Vec<String> = Vec::new();
+        for id in base.iter().map(String::as_str).chain(AI_SERVICES.iter().map(|s| s.0)) {
+            if AI_SERVICES.iter().any(|s| s.0 == id) && !out.iter().any(|o| o == id) {
+                out.push(id.to_string());
+            }
+        }
+        out
+    }
+}
 /// Where "Check for updates" (Settings → General) looks for new releases.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]

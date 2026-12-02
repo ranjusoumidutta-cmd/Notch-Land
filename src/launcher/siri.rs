@@ -1143,13 +1143,17 @@ impl Win {
                             &[(0.0, Color::rgba(0.0, 0.0, 0.0, 0.985)), (1.0, Color::rgba(0.0, 0.0, 0.0, 0.0))],
                         );
                     }
-                    let low = Rect::new(body.x, h - foot - 34.0, body.w, 36.0);
+                    let low = Rect::new(body.x, h - foot - 36.0, body.w, 52.0);
                     if let Some(g) = p.path(|b| super::rr(b, low, 0.0)) {
                         p.fill_geometry_vgrad(
                             &g,
                             low.y,
                             low.bottom(),
-                            &[(0.0, Color::rgba(0.04, 0.04, 0.045, 0.0)), (1.0, Color::rgba(0.04, 0.04, 0.045, 0.95))],
+                            &[
+                                (0.0, Color::rgba(0.04, 0.04, 0.045, 0.0)),
+                                (0.69, Color::rgba(0.04, 0.04, 0.045, 0.6)),
+                                (1.0, Color::rgba(0.04, 0.04, 0.045, 0.0)),
+                            ],
                         );
                     }
 

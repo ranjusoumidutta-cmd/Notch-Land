@@ -69,14 +69,35 @@ fn main() {
         return;
     }
 
-    let Some(_instance) = ipc::acquire_single_instance() else {
-        // Already running: hand our command line to the existing instance.
-        let cmd = if args.is_empty() { vec!["expand".to_string()] } else { args };
-        ipc::send_to_running(&cmd);
+    let instance = match ipc::acquire_single_instance() {
+        Some(h) => Some(h),
+        None => {
+            // Already running: hand our command line to the existing instance.
+            let cmd = if args.is_empty() { vec!["expand".to_string()] } else { args.clone() };
+            if ipc::send_to_running(&cmd) || !args.is_empty() {
+                return;
+            }
+            // (a copy is still closing: its window is gone but it has not ended yet, as right after an update;
+            // wait for it instead of giving up without a word)
+            let mut got = None;
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Some(h) = ipc::acquire_single_instance() {
+                    got = Some(h);
+                    break;
+                }
+            }
+            got
+        }
+    };
+    let Some(_instance) = instance else {
+        util::log_init();
+        log!("start: another copy of Dynamic Notch is still running and does not answer, so this one did not start");
         return;
     };
 
     util::log_init();
+    log!("Dynamic Notch {} starting", env!("CARGO_PKG_VERSION"));
     updater::tidy();
     std::panic::set_hook(Box::new(|info| {
         log!("PANIC: {info}");
@@ -119,6 +140,12 @@ fn run(cfg: config::Config, args: Vec<String>) -> windows::core::Result<()> {
         window::with_app(|a| a.on_ipc(args));
     }
     window::run_message_loop();
+    // (whatever happens while it closes, it is gone within three seconds, so an update or a new start never finds it
+    // half closed)
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::process::exit(0);
+    });
     // Windows' own minimize animation back as it was
     genie::shutdown();
     window::APP.with(|a| drop(a.borrow_mut().take()));
